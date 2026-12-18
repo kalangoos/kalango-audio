@@ -14,7 +14,7 @@ fn fed_stream() -> (Stream, Queue) {
 }
 
 fn fed_reader(q: &Queue) -> Reader {
-    Reader { queue: q.clone(), pid: Arc::new(std::sync::atomic::AtomicI32::new(0)), alive: Arc::new(AtomicBool::new(true)), quit: Arc::new(AtomicBool::new(false)), handle: None, born: std::time::Instant::now(), noted: false }
+    Reader { queue: q.clone(), pid: Arc::new(std::sync::atomic::AtomicI32::new(0)), alive: Arc::new(AtomicBool::new(true)), quit: Arc::new(AtomicBool::new(false)), handle: None, born: std::time::Instant::now(), died: Default::default(), noted: false }
 }
 
 /// A device being captured, fed by hand: no ALSA, no thread.
@@ -363,28 +363,39 @@ fn a_stream_that_cannot_be_read_is_tried_less_and_less_often() {
 }
 
 #[test]
-fn a_hole_in_the_sound_is_counted_as_lost_and_a_program_that_stops_is_not() {
+fn a_source_that_pauses_loses_nothing_and_a_queue_that_overflows_says_how_much() {
     let tone = |n: usize| (0..n).map(|i| [(i as f32 * 0.05).sin(), 0.0]);
-    let run = |silence_ms: u64| {
-        let (stream, q) = fed_device();
-        let (mut now, mut block) = (0u64, vec![[0f32; 2]; CHUNK]);
-        // sound for 2 s, nothing for `silence_ms`, sound again for 2 s
-        for (from, to, fed) in [(0, 2000, true), (2000, 2000 + silence_ms, false), (2000 + silence_ms, 4000 + silence_ms, true)] {
-            for _ in (from..to).step_by(10) {
+    // sound for 2 s, then four times: nothing for `pause_ms` and sound again for 1 s
+    let run = |stream: &Stream, q: &Queue, pause_ms: u64| {
+        let (mut now, mut block, mut silent) = (0u64, vec![[0f32; 2]; CHUNK], 0u64);
+        let mut plan = vec![(2000u64, true)];
+        for _ in 0..4 { plan.push((pause_ms, false)); plan.push((1000, true)); }
+        for (ms, fed) in plan {
+            for _ in (0..ms).step_by(10) {
                 if fed { jitter::push(&mut q.lock().unwrap(), tone(CHUNK)); }
                 stream.take(&mut block, now);
+                if now > 1_000_000 && block.iter().all(|f| f[0] == 0.0 && f[1] == 0.0) { silent += 1; }
                 now += 10_000;
             }
         }
-        stream.take_lost()
+        (stream.take_lost(), silent * 10)
     };
-    // 200 ms without sound in the middle of it: about that much is said to be lost (the buffer hides part of it)
-    let lost = run(200);
-    assert!((4_800..=16_000).contains(&lost), "{lost} frames");
-    // 3 s without sound: the program stopped, nothing was lost
-    assert_eq!(run(3000), 0);
-    // a queue that overflows says how much it threw away
+    for pause_ms in [100, 400, 900, 3000] {
+        // a device, and a program's stream: the silence is as long as the pauses (plus the buffer filling again) and
+        // nothing is said to be lost, because nothing was
+        let (device, q) = fed_device();
+        let (lost, silent_ms) = run(&device, &q, pause_ms);
+        assert_eq!(lost, 0, "a device that gave nothing for {pause_ms} ms, four times");
+        assert!(silent_ms >= 4 * pause_ms.saturating_sub(60) && silent_ms <= 4 * (pause_ms + 80), "{silent_ms} ms of silence for four pauses of {pause_ms} ms");
+        let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
+        let readers: Readers = Arc::new(Mutex::new(vec![("1".into(), fed_reader(&q), Jitter::default())]));
+        let program = Stream { queue: Arc::new(Mutex::new(VecDeque::new())), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None,
+            readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost: Default::default() };
+        assert_eq!(run(&program, &q, pause_ms).0, 0, "a program that paused for {pause_ms} ms, four times");
+    }
+    // a queue that overflows threw sound away: it says how much
     let mut q = VecDeque::new();
     assert_eq!(jitter::push(&mut q, tone(jitter::QUEUE_FRAMES + 700)), 700);
     assert_eq!(jitter::push(&mut q, tone(10)), 10);
+    assert_eq!(unread_frames(std::time::Duration::from_millis(250)), 12_000);
 }

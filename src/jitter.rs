@@ -63,10 +63,6 @@ pub fn push(q: &mut VecDeque<Frame>, frames: impl Iterator<Item = Frame>) -> u64
     over as u64
 }
 
-/// Silence shorter than this in the middle of a stream's sound is a hole (the sound did not arrive in time); longer than
-/// this, the program stopped playing, which is not a loss.
-pub const HOLE_US: u64 = 1_000_000;
-
 // ---------------- the engine's clock ----------------
 
 /// How far behind the engine may be and still make up for it, block after block (1 s).
@@ -180,16 +176,11 @@ pub struct Jitter {
     frac: f64,
     /// the frames just read, for the interpolation (the newest last)
     past: [Frame; HALF - 1],
-    /// the queue ran dry: when, and the frames of silence given since
-    hole: Option<(u64, u64)>,
-    /// frames of silence given where sound should have been (holes shorter than HOLE_US), for whoever tells the person;
-    /// taken with `std::mem::take`
-    pub lost: u64,
 }
 
 impl Default for Jitter {
     fn default() -> Jitter {
-        Jitter { primed: false, seen: 0, last_us: 0, burst: 0, low: usize::MAX, pulls: 0, want: None, level: 0.0, rate: 0.0, toward: 1.0, frac: 0.0, past: [[0.0; 2]; HALF - 1], hole: None, lost: 0 }
+        Jitter { primed: false, seen: 0, last_us: 0, burst: 0, low: usize::MAX, pulls: 0, want: None, level: 0.0, rate: 0.0, toward: 1.0, frac: 0.0, past: [[0.0; 2]; HALF - 1] }
     }
 }
 
@@ -212,12 +203,9 @@ impl Jitter {
         if !self.primed {
             if q.len() < self.target() + n + HALF + 1 {
                 self.seen = q.len();
-                if let Some((_, silent)) = self.hole.as_mut() { *silent += n as u64; }
                 return 0;
             }
             self.primed = true;
-            // (the sound is back: if it was away for a short while, that silence was a hole in it)
-            if let Some((since, silent)) = self.hole.take() { if now_us.saturating_sub(since) <= HOLE_US { self.lost += silent; } }
             (self.low, self.pulls, self.want, self.rate, self.frac) = (usize::MAX, 0, None, 0.0, 0.0);
         }
         count(0, 1);
@@ -225,14 +213,15 @@ impl Jitter {
         // the block at the rate in use, and the interpolation's reach past it
         let need = (n as f64 * (1.0 + self.rate.abs().max(SETTLE)) + self.frac).ceil() as usize + HALF + 1;
         let given = if q.len() < need {
-            // dry: the program stopped. What is left goes out as it is, and the buffer fills again before more sound
+            // dry: the program stopped or paused, or its sound is late: from here the two look the same, so the silence
+            // that follows is never called a loss. What is left goes out as it is, and the buffer fills again before
+            // more sound
             // (from the whole frame nearest to where the reading was)
             if self.frac >= 0.5 { q.pop_front(); }
             let give = q.len().min(n);
             for (o, f) in out.iter_mut().zip(q.drain(..give)) { o[0] += f[0]; o[1] += f[1]; }
             count(1, 1);
             count(2, (n - give) as u64);
-            self.hole = Some((now_us, (n - give) as u64));
             (self.primed, self.frac, self.rate) = (false, 0.0, 0.0);
             give
         } else {

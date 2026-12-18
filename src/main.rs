@@ -42,6 +42,7 @@ fn main() -> std::process::ExitCode {
         selftest::selftest_all(&dir);
         return std::process::ExitCode::SUCCESS;
     }
+    engine::sweep_reservations_at_start();
     if let Some(dir) = arg_after("--selftest-rec", "/tmp/kalango-audio-selftest-rec") {
         selftest::selftest_rec(&dir);
         return std::process::ExitCode::SUCCESS;

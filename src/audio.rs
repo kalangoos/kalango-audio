@@ -75,8 +75,9 @@ pub struct Stream {
     readers: Option<Readers>,
     /// a device being captured: the buffer in front of `queue` (crate::jitter)
     jitter: Mutex<Jitter>,
-    /// frames of captured sound that were lost and not yet told to the engine (`take_lost`): thrown away because a queue
-    /// was full, or silence given where the sound did not arrive in time
+    /// frames of captured sound that were lost for certain and not yet told to the engine (`take_lost`): thrown away
+    /// because a queue was full, dropped by the device (an overrun), or played by a stream while its reader was dead.
+    /// Silence is never counted: a program that pauses and sound that is late look the same from here.
     lost: Arc<AtomicU64>,
 }
 
@@ -92,14 +93,9 @@ impl Stream {
                 for (_, r, jitter) in readers.lock().unwrap().iter_mut() {
                     let mut q = r.queue.lock().unwrap();
                     if r.alive.load(Ordering::SeqCst) { jitter.pull(&mut q, out, now_us); } else { jitter.drain(&mut q, out); }
-                    self.lost.fetch_add(std::mem::take(&mut jitter.lost), Ordering::Relaxed);
                 }
             }
-            None => {
-                let mut jitter = self.jitter.lock().unwrap();
-                jitter.pull(&mut self.queue.lock().unwrap(), out, now_us);
-                self.lost.fetch_add(std::mem::take(&mut jitter.lost), Ordering::Relaxed);
-            }
+            None => { self.jitter.lock().unwrap().pull(&mut self.queue.lock().unwrap(), out, now_us); }
         }
     }
 
@@ -395,8 +391,9 @@ struct Reader {
     /// the two always kills pw-record, so `stop` never waits for a process nobody told to end.
     quit: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
-    /// when it started, and whether its end was already seen by the search (start_app)
+    /// when it started, when it ended, and whether its end was already seen by the search (start_app)
     born: std::time::Instant,
+    died: Arc<Mutex<Option<std::time::Instant>>>,
     noted: bool,
 }
 
@@ -405,6 +402,9 @@ struct Reader {
 fn retry_after(fails: u32) -> std::time::Duration {
     std::time::Duration::from_millis((200u64 << fails.min(10)).min(10_000))
 }
+
+/// Frames a stream played in this long.
+fn unread_frames(time: std::time::Duration) -> u64 { time.as_micros() as u64 * 48 / 1000 }
 
 /// A reader that ended this soon after starting did not get to read: the next try waits (`retry_after`).
 const DIED_ON_OPENING: std::time::Duration = std::time::Duration::from_secs(1);
@@ -416,14 +416,15 @@ impl Reader {
         let pid = Arc::new(std::sync::atomic::AtomicI32::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let quit = Arc::new(AtomicBool::new(false));
-        let (q, p, a, qt, serial) = (queue.clone(), pid.clone(), alive.clone(), quit.clone(), serial.to_string());
+        let died: Arc<Mutex<Option<std::time::Instant>>> = Default::default();
+        let (q, p, a, qt, serial, d) = (queue.clone(), pid.clone(), alive.clone(), quit.clone(), serial.to_string(), died.clone());
         let handle = std::thread::spawn(move || {
             let child = std::process::Command::new("pw-record")
                 .args(["--rate", "48000", "--channels", "2", "--format", "f32", "--latency", "20ms", "--target", &serial, "-"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn();
-            let mut child = match child { Ok(c) => c, Err(_) => { a.store(false, Ordering::SeqCst); return; } };
+            let mut child = match child { Ok(c) => c, Err(_) => { *d.lock().unwrap() = Some(std::time::Instant::now()); a.store(false, Ordering::SeqCst); return; } };
             p.store(child.id() as i32, Ordering::SeqCst);
             if qt.load(Ordering::SeqCst) { let _ = child.kill(); }
             if let Some(mut out) = child.stdout.take() {
@@ -446,9 +447,10 @@ impl Reader {
             }
             let _ = child.kill();
             let _ = child.wait();
+            *d.lock().unwrap() = Some(std::time::Instant::now());
             a.store(false, Ordering::SeqCst);
         });
-        Reader { queue, pid, alive, quit, handle: Some(handle), born: std::time::Instant::now(), noted: false }
+        Reader { queue, pid, alive, quit, handle: Some(handle), born: std::time::Instant::now(), died, noted: false }
     }
     /// Tells pw-record to end, without waiting for it.
     fn end(&self) {
@@ -559,6 +561,8 @@ impl Stream {
             let (mut pending, mut quick) = (false, 0u32);
             // streams whose reader ended right after starting: how many times in a row, and when to try again
             let mut retry: std::collections::HashMap<String, (u32, std::time::Instant)> = Default::default();
+            // streams that still play and whose reader ended: since when nobody reads them
+            let mut unread: std::collections::HashMap<String, std::time::Instant> = Default::default();
             while !s.load(Ordering::Relaxed) {
                 pending |= watch.changed.swap(false, Ordering::SeqCst) || rd.lock().unwrap().iter().any(|(_, r, _)| !r.noted && !r.alive.load(Ordering::SeqCst));
                 let since = last_scan.elapsed().as_millis();
@@ -570,6 +574,7 @@ impl Stream {
                     for (ser, r, _) in rd.lock().unwrap().iter_mut() {
                         if r.noted || r.alive.load(Ordering::SeqCst) { continue; }
                         r.noted = true;
+                        if found.iter().any(|a| &a.serial == ser) { unread.entry(ser.clone()).or_insert(r.died.lock().unwrap().unwrap_or_else(std::time::Instant::now)); }
                         if r.born.elapsed() < DIED_ON_OPENING {
                             let fails = retry.get(ser).map_or(0, |(n, _)| *n) + 1;
                             retry.insert(ser.clone(), (fails, std::time::Instant::now() + retry_after(fails)));
@@ -597,6 +602,15 @@ impl Stream {
                         (gone, g.is_empty())
                     };
                     for (_, mut r, _) in gone { r.stop(); }
+                    // what a stream played while nobody read it is lost for certain (it is in the listing, playing, and
+                    // its reader was dead): counted up to now, and on until a reader of it is alive again
+                    let reading: Vec<String> = rd.lock().unwrap().iter().filter(|(_, r, _)| r.alive.load(Ordering::SeqCst)).map(|(ser, _, _)| ser.clone()).collect();
+                    unread.retain(|ser, from| {
+                        if !found.iter().any(|a| &a.serial == ser) { return false; }
+                        lo.fetch_add(unread_frames(from.elapsed()), Ordering::Relaxed);
+                        *from = std::time::Instant::now();
+                        !reading.contains(ser)
+                    });
                     *e.lock().unwrap() = if none { Some(trf("Waiting for “{app}” to play some sound", &[("app", app_label(&want))])) } else { None };
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
