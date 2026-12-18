@@ -22,6 +22,13 @@ pub fn selftest(dir: &str) {
     std::thread::sleep(std::time::Duration::from_millis(secs.map(|v| (v * 1000.0) as u64).unwrap_or(if app.is_some() { 5000 } else { 2500 })));
     let st = eng.shared.rec.lock().unwrap().clone();
     for (k, v) in st { println!("recorder {k}: {} {:.2}s {} bytes {}", v.state, v.seconds, v.bytes, v.file); }
+    let (slow, skipped) = (eng.shared.slow.lock().unwrap().clone(), eng.shared.skipped_us.load(std::sync::atomic::Ordering::Relaxed));
+    println!("engine: skipped {:.1} ms of sound, {} slow passes", skipped as f64 / 1000.0, slow.len());
+    for t in slow.iter().filter(|t| t.total > 100_000 || t.late > 100_000) {
+        println!("  slow pass at {:.2} s: started {:.1} ms late, took {:.1} ms (locks {:.1}, capture {:.1}, open {:.1}, write {:.1}, close {:.1}, sinks {:.1}, effects {:.1})",
+            t.at_ms as f64 / 1000.0, t.late as f64 / 1000.0, t.total as f64 / 1000.0, t.locks as f64 / 1000.0, t.capture as f64 / 1000.0, t.open as f64 / 1000.0,
+            t.write as f64 / 1000.0, t.close as f64 / 1000.0, t.sinks as f64 / 1000.0, t.dsp as f64 / 1000.0);
+    }
     drop(eng);
     if app.is_some() {
         let c = crate::audio::capture_stats();

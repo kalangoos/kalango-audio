@@ -35,7 +35,37 @@ pub struct Shared {
     pub load: std::sync::atomic::AtomicU32,
     /// chunks that took longer than the sound they carried (the sound may have glitched)
     pub overruns: std::sync::atomic::AtomicU32,
+    /// the passes of the audio thread that took long or started late, each with where the time went (the last SLOW_KEPT)
+    pub slow: Mutex<Vec<SlowTick>>,
+    /// sound the audio thread skipped because it fell too far behind to catch up, in microseconds
+    pub skipped_us: std::sync::atomic::AtomicU64,
 }
+
+/// One pass of the audio thread (10 ms of sound) that took more than SLOW_US or started that late: where the time went,
+/// in microseconds. Kept in memory only, for the self-test and for whoever looks for a recording that skipped.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SlowTick {
+    /// when, in milliseconds since the session started
+    pub at_ms: u64,
+    /// how late the pass started (the thread was not woken on time)
+    pub late: u64,
+    /// taking the session's blocks and the other locks shared with the interface
+    pub locks: u64,
+    /// the sources: taking the sound of devices and programs, opening them
+    pub capture: u64,
+    /// the recorders: opening a file, writing (or handing the sound to the writer), finishing a file
+    pub open: u64,
+    pub write: u64,
+    pub close: u64,
+    /// sending to the encoders of live streams and to the transcription, and to the output devices
+    pub sinks: u64,
+    /// everything else: the effects and the meters
+    pub dsp: u64,
+    pub total: u64,
+}
+
+pub const SLOW_US: u64 = 20_000;
+pub const SLOW_KEPT: usize = 200;
 
 pub struct Engine {
     stop: Arc<AtomicBool>,
@@ -706,17 +736,23 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
     let chunk_dur = Duration::from_micros(10_000);
     let mut next = Instant::now();
     let mut load_avg = 0.0f32;
+    let (began, mut late) = (Instant::now(), 0u64);
+    let us = |t: Instant| t.elapsed().as_micros() as u64;
     while !stop.load(Ordering::Relaxed) {
         let work_start = Instant::now();
+        let mut tick = SlowTick { at_ms: began.elapsed().as_millis() as u64, late, ..Default::default() };
         let blocks = sh.blocks.lock().unwrap().clone();
         let session = sh.session_name.lock().unwrap().clone();
         rt.retain(|id, _| blocks.iter().any(|b| b.id == *id));
+        tick.locks = us(work_start);
 
         // order: sources first, then follow the wires
         let order = topo(&blocks);
         bufs.clear();
         for id in order {
             let b = blocks.iter().find(|b| b.id == id).unwrap();
+            let block_start = Instant::now();
+            let before = (tick.open, tick.write, tick.close);
             let r = rt.entry(id).or_insert_with(|| Rt { dsp: Dsp::default(), rs: None, stream: None, stream2: None, device: String::new(), sink: None, started: None, tf_tx: None });
             // gather input
             let mut inp = vec![[0f32; 2]; CHUNK];
@@ -771,7 +807,7 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                         for f in &out { q.push_back([f[0] * g, f[1] * g]); }
                         while q.len() > 9600 { q.pop_front(); }
                     }
-                    "recorder" => record(&sh, b, r, &out, &session),
+                    "recorder" => record(&sh, b, r, &out, &session, &mut tick),
                     "mixer" => {
                         let tracks: Vec<Vec<Frame>> = ups.iter().take(5).map(|u| u.1.clone()).collect();
                         out = crate::dsp::mix_tracks(&tracks, &b.p, &mut r.dsp.fade_out);
@@ -857,8 +893,16 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                 r.tf_tx = None;
                 r.sink = None;
             } else if b.kind == "recorder" {
-                if let Some(rs) = r.rs.as_mut() { if let Some(rec) = rs.rec.take() { end_file(&sh, id, rec); } }
+                if let Some(rs) = r.rs.as_mut() { if let Some(rec) = rs.rec.take() { let t = Instant::now(); end_file(&sh, id, rec); tick.close += us(t); } }
             }
+            // (where this block's time goes: a recorder's is counted inside it, by what it did)
+            let spent = us(block_start).saturating_sub((tick.open - before.0) + (tick.write - before.1) + (tick.close - before.2));
+            match b.kind.as_str() {
+                k if is_source(k) => tick.capture += spent,
+                "radio_stream" | "rtmp_stream" | "transcribe" | "device_output" => tick.sinks += spent,
+                _ => tick.dsp += spent,
+            }
+            let meter_start = Instant::now();
             // meter
             let mut m = Meter::default();
             let mut sq = [0f32; 2];
@@ -867,6 +911,13 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
             let _ = &mut hold;
             sh.meters.lock().unwrap().insert(id, m);
             bufs.insert(id, out);
+            tick.locks += us(meter_start);
+        }
+        tick.total = us(work_start);
+        if tick.total > SLOW_US || tick.late > SLOW_US {
+            let mut g = sh.slow.lock().unwrap();
+            if g.len() >= SLOW_KEPT { g.remove(0); }
+            g.push(tick);
         }
         let load = work_start.elapsed().as_secs_f32() / chunk_dur.as_secs_f32();
         if load > 1.0 { sh.overruns.fetch_add(1, Ordering::Relaxed); }
@@ -875,7 +926,12 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
         // pace to real time
         next += chunk_dur;
         let now = Instant::now();
-        if next > now { std::thread::sleep(next - now); } else if now - next > Duration::from_millis(200) { next = now; }
+        if next > now { std::thread::sleep(next - now); } else if now - next > Duration::from_millis(200) {
+            sh.skipped_us.fetch_add((now - next).as_micros() as u64, Ordering::Relaxed);
+            next = now;
+        }
+        // (how late this pass starts: past the time it was due)
+        late = Instant::now().saturating_duration_since(next).as_micros() as u64;
     }
     for (rid, r) in rt.iter_mut() {
         if let Some(rs) = r.rs.as_mut() { if let Some(rec) = rs.rec.take() { end_file(&sh, *rid, rec); } }
@@ -911,7 +967,8 @@ fn topo(blocks: &[Block]) -> Vec<u64> {
 pub const SILENCE_DB: f64 = -50.0;
 pub const SILENCE_SECONDS: f64 = 10.0;
 
-fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str) {
+fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str, tick: &mut SlowTick) {
+    let us = |t: Instant| t.elapsed().as_micros() as u64;
     let p = &b.p;
     let rs = r.rs.get_or_insert_with(|| RecState {
         rec: None, counter: 0, silent_frames: 0, silent_state: false, finished: false,
@@ -926,7 +983,7 @@ fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str) {
     let req = p.num("split_req", 0.0);
     if req != rs.last_split_req {
         rs.last_split_req = req;
-        if let Some(rec) = rs.rec.take() { end_file(sh, b.id, rec); }
+        if let Some(rec) = rs.rec.take() { { let t = Instant::now(); end_file(sh, b.id, rec); tick.close += us(t); } }
     }
 
     // silence handling
@@ -940,8 +997,8 @@ fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str) {
         let long_silence = rs.silent_frames >= needed;
         match p.num("silence_action", 1.0) as i32 {
             1 => { rs.silent_state = long_silence; }
-            2 => { if long_silence { if let Some(rec) = rs.rec.take() { end_file(sh, b.id, rec); } rs.silent_state = true; } else if peak >= thr { rs.silent_state = false; } }
-            3 => { if long_silence && rs.file_started { if let Some(rec) = rs.rec.take() { end_file(sh, b.id, rec); } rs.finished = true; } }
+            2 => { if long_silence { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); end_file(sh, b.id, rec); tick.close += us(t); } } rs.silent_state = true; } else if peak >= thr { rs.silent_state = false; } }
+            3 => { if long_silence && rs.file_started { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); end_file(sh, b.id, rec); tick.close += us(t); } } rs.finished = true; } }
             _ => {}
         }
     } else { rs.silent_state = false; rs.silent_frames = 0; }
@@ -955,12 +1012,15 @@ fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str) {
     } else {
         if rs.rec.is_none() {
             rs.counter += 1;
-            match open_recording(b, session, rs.counter, sh.session_rate.load(Ordering::Relaxed)) {
+            let t = Instant::now();
+            let opened = open_recording(b, session, rs.counter, sh.session_rate.load(Ordering::Relaxed));
+            tick.open += us(t);
+            match opened {
                 Ok(rec) => { rs.rec = Some(rec); rs.file_started = true; }
                 Err(e) => { sh.rec.lock().unwrap().insert(status_key, RecStatus { state: format!("error: {e}"), ..Default::default() }); return; }
             }
         }
-        if let Some(rec) = rs.rec.as_mut() { write_frames(rec, input, depth, p.num("dither", 0.0) as i32); }
+        if let Some(rec) = rs.rec.as_mut() { let t = Instant::now(); write_frames(rec, input, depth, p.num("dither", 0.0) as i32); tick.write += us(t); }
         // file limits
         let (mut split_now, mut stop_now) = (false, false);
         if let Some(rec) = rs.rec.as_ref() {
@@ -978,7 +1038,7 @@ fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str) {
             }
         }
         if split_now || stop_now {
-            if let Some(rec) = rs.rec.take() { end_file(sh, b.id, rec); }
+            if let Some(rec) = rs.rec.take() { { let t = Instant::now(); end_file(sh, b.id, rec); tick.close += us(t); } }
             if stop_now { rs.finished = true; state = "finished"; }
         }
     }
