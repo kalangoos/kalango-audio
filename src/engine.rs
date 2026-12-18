@@ -746,10 +746,7 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                             let mut errs = sh.errors.lock().unwrap();
                             match st.error.lock().unwrap().clone() { Some(e) => { errs.insert(id, e); } None => { errs.remove(&id); } }
                         }
-                        {
-                            let mut q = st.queue.lock().unwrap();
-                            for o in out.iter_mut() { *o = q.pop_front().unwrap_or([0.0; 2]); }
-                        }
+                        st.take(&mut out);
                         // Advanced: also listen to the default input, mixed in or kept on the left channel
                         if is_app && b.p.num("capture_inputs", 0.0) > 0.5 {
                             let st2 = r.stream2.get_or_insert_with(|| Stream::start("default", true));

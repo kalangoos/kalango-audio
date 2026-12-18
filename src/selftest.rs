@@ -17,10 +17,18 @@ pub fn selftest(dir: &str) {
         if b.id == r { b.p.set_text("folder", dir); b.p.set_text("file_name", "selftest %name %counter"); b.p.set_text("format", "WAV"); }
     }
     let eng = Engine::start(s.blocks.clone(), &s.name);
-    std::thread::sleep(std::time::Duration::from_millis(if app.is_some() { 5000 } else { 2500 }));
+    // (KALANGO_AUDIO_SELFTEST_SECS: how long to record, to look for gaps in a longer capture)
+    let secs = std::env::var("KALANGO_AUDIO_SELFTEST_SECS").ok().and_then(|v| v.parse::<f64>().ok());
+    std::thread::sleep(std::time::Duration::from_millis(secs.map(|v| (v * 1000.0) as u64).unwrap_or(if app.is_some() { 5000 } else { 2500 })));
     let st = eng.shared.rec.lock().unwrap().clone();
     for (k, v) in st { println!("recorder {k}: {} {:.2}s {} bytes {}", v.state, v.seconds, v.bytes, v.file); }
     drop(eng);
+    if app.is_some() {
+        let c = crate::audio::capture_stats();
+        let ms = |frames: u64, ticks: u64| if ticks == 0 { 0.0 } else { frames as f64 / ticks as f64 / 48.0 };
+        println!("capture mixer: {} ticks, {} short, {} frames of silence put in, {:.1} ms waiting on average", c.mix_ticks, c.mix_short, c.mix_missing, ms(c.mix_depth, c.mix_ticks));
+        println!("capture engine: {} ticks, {} short, {} frames of silence put in, {:.1} ms waiting on average", c.take_ticks, c.take_short, c.take_missing, ms(c.take_depth, c.take_ticks));
+    }
 }
 
 /// Headless checks of the newer blocks; each scenario records two seconds into its own folder.

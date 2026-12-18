@@ -62,15 +62,54 @@ fn open(name: &str, capture: bool) -> Result<Pcm, String> {
 
 pub type Queue = Arc<Mutex<VecDeque<Frame>>>;
 
+/// What the capture of a program's sound did, counted since the process started: for the self-test and for whoever looks
+/// for gaps in a recording. A "short" tick is one that wanted a block of samples and found fewer in the queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaptureStats {
+    /// ticks of the mixer with at least one program stream, how many of them found a stream's queue short, and the frames
+    /// of silence that went in their place
+    pub mix_ticks: u64,
+    pub mix_short: u64,
+    pub mix_missing: u64,
+    /// the frames waiting in the streams' queues, summed over those ticks (the delay the queue adds: mix_depth / mix_ticks)
+    pub mix_depth: u64,
+    /// the same, for the engine taking the mixed block every 10 ms
+    pub take_ticks: u64,
+    pub take_short: u64,
+    pub take_missing: u64,
+    pub take_depth: u64,
+}
+
+static STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+fn count(i: usize, n: u64) { STATS[i].fetch_add(n, Ordering::Relaxed); }
+
+pub fn capture_stats() -> CaptureStats {
+    let v = |i: usize| STATS[i].load(Ordering::Relaxed);
+    CaptureStats { mix_ticks: v(0), mix_short: v(1), mix_missing: v(2), mix_depth: v(3), take_ticks: v(4), take_short: v(5), take_missing: v(6), take_depth: v(7) }
+}
+
 /// A running capture or playback thread feeding / draining a queue of stereo frames.
 pub struct Stream {
     pub queue: Queue,
     stop: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// a program's sound (start_app), not a device
+    app: bool,
 }
 
 impl Stream {
+    /// The next block of a capture, for the engine: what the queue has, silence for what it does not.
+    pub fn take(&self, out: &mut [Frame]) {
+        let mut q = self.queue.lock().unwrap();
+        if self.app && self.error.lock().unwrap().is_none() {
+            count(4, 1);
+            count(7, q.len() as u64);
+            if q.len() < out.len() { count(5, 1); count(6, (out.len() - q.len()) as u64); }
+        }
+        for o in out.iter_mut() { *o = q.pop_front().unwrap_or([0.0; 2]); }
+    }
+
     pub fn start(device: &str, capture: bool) -> Stream {
         let queue: Queue = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -107,7 +146,7 @@ impl Stream {
             }
             unsafe { (a.close)(pcm.0); }
         });
-        Stream { queue, stop, error, handle: Some(handle) }
+        Stream { queue, stop, error, handle: Some(handle), app: false }
     }
 }
 
@@ -415,8 +454,11 @@ impl Stream {
                 }
                 // mix 10 ms from every stream into the output queue
                 let mut mix = vec![[0f32; 2]; CHUNK];
+                if !readers.is_empty() { count(0, 1); }
                 for (_, r) in readers.iter() {
                     let mut g = r.queue.lock().unwrap();
+                    count(3, g.len() as u64);
+                    if g.len() < CHUNK { count(1, 1); count(2, (CHUNK - g.len()) as u64); }
                     for m in mix.iter_mut() {
                         if let Some(f) = g.pop_front() { m[0] += f[0]; m[1] += f[1]; } else { break; }
                     }
@@ -432,6 +474,6 @@ impl Stream {
             }
             for (_, r) in readers.iter_mut() { r.stop(); }
         });
-        Stream { queue, stop, error, handle: Some(handle) }
+        Stream { queue, stop, error, handle: Some(handle), app: true }
     }
 }
