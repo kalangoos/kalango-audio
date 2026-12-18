@@ -16,6 +16,8 @@
  "This would play the computer’s sound again on top of itself": "コンピューターの音がそれ自体に重ねて再生されてしまいます",
  "Video call (Zoom, Skype, Teams…)": "ビデオ通話（Zoom、Skype、Teams…）",
  "Waiting for “{app}” to play some sound": "「{app}」が音を再生するのを待っています",
+ "The computer could not keep up: {secs} s of sound were skipped": "コンピューターが追いつけませんでした：{secs} 秒分の音が飛ばされました",
+ "The disk could not keep up: {secs} s of sound were not recorded": "ディスクが追いつけませんでした：{secs} 秒分の音が録音されませんでした",
  "could not create the folder: {err}": "フォルダーを作成できませんでした：{err}",
  "could not move “{path}” to the trash": "「{path}」をゴミ箱に移動できませんでした",
  "could not transcribe: {err}": "文字起こしできませんでした：{err}",

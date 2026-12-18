@@ -16,6 +16,8 @@
  "This would play the computer’s sound again on top of itself": "这会让电脑的声音叠加在自身之上再播放一遍",
  "Video call (Zoom, Skype, Teams…)": "视频通话（Zoom、Skype、Teams…）",
  "Waiting for “{app}” to play some sound": "正在等待“{app}”播放声音",
+ "The computer could not keep up: {secs} s of sound were skipped": "计算机跟不上：跳过了 {secs} 秒的声音",
+ "The disk could not keep up: {secs} s of sound were not recorded": "磁盘跟不上：有 {secs} 秒的声音没有录下",
  "could not create the folder: {err}": "无法创建文件夹：{err}",
  "could not move “{path}” to the trash": "无法将“{path}”移到回收站",
  "could not transcribe: {err}": "无法转录：{err}",

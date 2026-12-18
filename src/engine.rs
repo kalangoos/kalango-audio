@@ -39,7 +39,16 @@ pub struct Shared {
     pub slow: Mutex<Vec<SlowTick>>,
     /// sound the audio thread skipped because it fell too far behind to catch up, in microseconds
     pub skipped_us: std::sync::atomic::AtomicU64,
+    /// frames that did not reach a file because its writer's queue was full, the longest one write took (microseconds)
+    /// and the most blocks that waited for a writer
+    pub unwritten: std::sync::atomic::AtomicU64,
+    pub slowest_write_us: std::sync::atomic::AtomicU64,
+    pub most_queued: std::sync::atomic::AtomicU64,
+    /// the threads still finishing a file (the engine waits for them when it ends)
+    closing: Closing,
 }
+
+type Closing = Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>;
 
 /// One pass of the audio thread (10 ms of sound) that took more than SLOW_US or started that late: where the time went,
 /// in microseconds. Kept in memory only, for the self-test and for whoever looks for a recording that skipped.
@@ -486,6 +495,102 @@ fn close_recording(r: Recording) {
     }
 }
 
+/// A recorder's writer holds this many blocks (30 s of sound, 11 MB) while the disk or the encoder is busy.
+pub const WRITER_BLOCKS: usize = 3000;
+
+/// What a file's writer says back to the engine.
+#[derive(Default)]
+struct FileStatus {
+    path: Mutex<String>,
+    bytes: std::sync::atomic::AtomicU64,
+    error: Mutex<Option<String>>,
+    queued: std::sync::atomic::AtomicU64,
+}
+
+/// A file being recorded. Opening it, writing to it (the disk, or the encoder's pipe) and finishing it happen in a thread
+/// of its own: the audio thread only hands each block over, and never waits. The queue between them is bounded; a block
+/// that does not fit is lost, counted (`lost`) and reported to the person.
+struct RecFile {
+    tx: Option<std::sync::mpsc::SyncSender<(Vec<Frame>, u16, i32)>>,
+    status: Arc<FileStatus>,
+    /// frames handed to the writer, and frames that did not fit
+    frames: u64,
+    lost: u64,
+    handle: Option<std::thread::JoinHandle<()>>,
+    closing: Closing,
+}
+
+impl RecFile {
+    /// Starts a writer: `work` receives the blocks, in its own thread, until the file is finished (the channel closes).
+    fn start(closing: &Closing, blocks: usize, work: impl FnOnce(std::sync::mpsc::Receiver<(Vec<Frame>, u16, i32)>, Arc<FileStatus>) + Send + 'static) -> RecFile {
+        let (tx, rx) = std::sync::mpsc::sync_channel(blocks);
+        let status = Arc::new(FileStatus::default());
+        let st = status.clone();
+        let handle = std::thread::spawn(move || work(rx, st));
+        RecFile { tx: Some(tx), status, frames: 0, lost: 0, handle: Some(handle), closing: closing.clone() }
+    }
+
+    fn open(sh: &Arc<Shared>, b: &Block, session: &str, counter: u32) -> RecFile {
+        let (sh2, b2, session, rate) = (sh.clone(), b.clone(), session.to_string(), sh.session_rate.load(Ordering::Relaxed));
+        RecFile::start(&sh.closing, WRITER_BLOCKS, move |rx, st| {
+            let mut rec = match open_recording(&b2, &session, counter, rate) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    *st.error.lock().unwrap() = Some(e);
+                    for _ in rx {}
+                    return;
+                }
+            };
+            *st.path.lock().unwrap() = rec.path.clone();
+            for (data, depth, dither) in rx {
+                let t = Instant::now();
+                write_frames(&mut rec, &data, depth, dither);
+                sh2.slowest_write_us.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                st.bytes.store(rec.bytes, Ordering::Relaxed);
+                st.queued.fetch_sub(1, Ordering::Relaxed);
+            }
+            end_file(&sh2, b2.id, rec);
+        })
+    }
+
+    /// Hands a block to the writer. False when it did not fit: the writer is more than the whole queue behind.
+    fn send(&mut self, data: &[Frame], depth: u16, dither: i32) -> bool {
+        let Some(tx) = self.tx.as_ref() else { return false };
+        self.status.queued.fetch_add(1, Ordering::Relaxed);
+        if tx.try_send((data.to_vec(), depth, dither)).is_ok() {
+            self.frames += data.len() as u64;
+            true
+        } else {
+            self.status.queued.fetch_sub(1, Ordering::Relaxed);
+            self.lost += data.len() as u64;
+            false
+        }
+    }
+
+    fn path(&self) -> String { self.status.path.lock().unwrap().clone() }
+    fn bytes(&self) -> u64 { self.status.bytes.load(Ordering::Relaxed) }
+    fn error(&self) -> Option<String> { self.status.error.lock().unwrap().clone() }
+    fn queued(&self) -> u64 { self.status.queued.load(Ordering::Relaxed) }
+}
+
+/// Finishing a file is closing the channel: the writer writes what is waiting, closes the file and reports it, while the
+/// audio thread goes on. The engine waits for these threads when it ends.
+impl Drop for RecFile {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(h) = self.handle.take() { self.closing.lock().unwrap().push(h); }
+    }
+}
+
+/// What the person is told when sound was lost: by the engine skipping time, or by a writer that could not keep up.
+fn loss_note(skipped_us: u64, unwritten: u64) -> Option<String> {
+    let secs = |v: f64| format!("{:.1}", v.max(0.1));
+    let mut parts = vec![];
+    if skipped_us > 0 { parts.push(trf("The computer could not keep up: {secs} s of sound were skipped", &[("secs", secs(skipped_us as f64 / 1e6))])); }
+    if unwritten > 0 { parts.push(trf("The disk could not keep up: {secs} s of sound were not recorded", &[("secs", secs(unwritten as f64 / SR as f64))])); }
+    if parts.is_empty() { None } else { Some(parts.join(" · ")) }
+}
+
 /// Finishes a file: closes it, writes tags into files we wrote ourselves, and reports that the file is done.
 fn end_file(sh: &Shared, block: u64, rec: Recording) {
     let path = rec.path.clone();
@@ -499,7 +604,10 @@ fn end_file(sh: &Shared, block: u64, rec: Recording) {
 }
 
 struct RecState {
-    rec: Option<Recording>,
+    rec: Option<RecFile>,
+    /// frames this recorder lost to a writer that could not keep up, and when opening a file last failed
+    unwritten: u64,
+    failed: Option<Instant>,
     counter: u32,
     silent_frames: u64,
     silent_state: bool,
@@ -734,13 +842,16 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
     let mut bufs: HashMap<u64, Vec<Frame>> = HashMap::new();
     let mut hold: HashMap<u64, Meter> = HashMap::new();
     let chunk_dur = Duration::from_micros(10_000);
-    let mut next = Instant::now();
     let mut load_avg = 0.0f32;
     let (began, mut late) = (Instant::now(), 0u64);
     let us = |t: Instant| t.elapsed().as_micros() as u64;
+    // the engine's clock (crate::jitter): a late pass is made up for; time is skipped only past CATCH_UP_US
+    let mut pacer = crate::jitter::Pacer::new(0);
     while !stop.load(Ordering::Relaxed) {
         let work_start = Instant::now();
-        let mut tick = SlowTick { at_ms: began.elapsed().as_millis() as u64, late, ..Default::default() };
+        let now_us = us(began);
+        let mut tick = SlowTick { at_ms: now_us / 1000, late, ..Default::default() };
+        sh.closing.lock().unwrap().retain(|h| !h.is_finished());
         let blocks = sh.blocks.lock().unwrap().clone();
         let session = sh.session_name.lock().unwrap().clone();
         rt.retain(|id, _| blocks.iter().any(|b| b.id == *id));
@@ -782,12 +893,12 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                             let mut errs = sh.errors.lock().unwrap();
                             match st.error.lock().unwrap().clone() { Some(e) => { errs.insert(id, e); } None => { errs.remove(&id); } }
                         }
-                        st.take(&mut out);
+                        st.take(&mut out, now_us);
                         // Advanced: also listen to the default input, mixed in or kept on the left channel
                         if is_app && b.p.num("capture_inputs", 0.0) > 0.5 {
                             let st2 = r.stream2.get_or_insert_with(|| Stream::start("default", true));
-                            let mut q2 = st2.queue.lock().unwrap();
-                            let input: Vec<Frame> = (0..out.len()).map(|_| q2.pop_front().unwrap_or([0.0; 2])).collect();
+                            let mut input = vec![[0f32; 2]; out.len()];
+                            st2.take(&mut input, now_us);
                             out = combine_app_input(&out, &input, b.p.num("split_channels", 0.0) > 0.5);
                         } else { r.stream2 = None; }
                     }
@@ -893,7 +1004,7 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                 r.tf_tx = None;
                 r.sink = None;
             } else if b.kind == "recorder" {
-                if let Some(rs) = r.rs.as_mut() { if let Some(rec) = rs.rec.take() { let t = Instant::now(); end_file(&sh, id, rec); tick.close += us(t); } }
+                if let Some(rs) = r.rs.as_mut() { if let Some(rec) = rs.rec.take() { let t = Instant::now(); drop(rec); tick.close += us(t); } }
             }
             // (where this block's time goes: a recorder's is counted inside it, by what it did)
             let spent = us(block_start).saturating_sub((tick.open - before.0) + (tick.write - before.1) + (tick.close - before.2));
@@ -924,18 +1035,26 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
         load_avg = load_avg * 0.9 + load * 0.1;
         sh.load.store((load_avg * 1000.0) as u32, Ordering::Relaxed);
         // pace to real time
-        next += chunk_dur;
-        let now = Instant::now();
-        if next > now { std::thread::sleep(next - now); } else if now - next > Duration::from_millis(200) {
-            sh.skipped_us.fetch_add((now - next).as_micros() as u64, Ordering::Relaxed);
-            next = now;
+        match pacer.after_pass(us(began)) {
+            crate::jitter::Pace::Wait(d) => std::thread::sleep(Duration::from_micros(d)),
+            crate::jitter::Pace::Late => {}
+            crate::jitter::Pace::Skip(skipped) => {
+                // too far behind to make up for: this much time is skipped, every capture drops the same sound (so what
+                // follows is where it would be), and the person is told (record)
+                sh.skipped_us.fetch_add(skipped * chunk_dur.as_micros() as u64, Ordering::Relaxed);
+                for (id, r) in rt.iter() {
+                    if !blocks.iter().any(|b| b.id == *id && is_source(&b.kind)) { continue; }
+                    for st in [r.stream.as_ref(), r.stream2.as_ref()].into_iter().flatten() { st.skip(skipped as usize * CHUNK); }
+                }
+            }
         }
         // (how late this pass starts: past the time it was due)
-        late = Instant::now().saturating_duration_since(next).as_micros() as u64;
+        late = pacer.late(us(began));
     }
-    for (rid, r) in rt.iter_mut() {
-        if let Some(rs) = r.rs.as_mut() { if let Some(rec) = rs.rec.take() { end_file(&sh, *rid, rec); } }
-    }
+    // the files being written are finished by their writers: the engine ends when they did
+    drop(rt);
+    let closing = std::mem::take(&mut *sh.closing.lock().unwrap());
+    for h in closing { let _ = h.join(); }
 }
 
 /// "Include audio input": the input is added to the program's sound, or, with "Split between channels",
@@ -967,11 +1086,11 @@ fn topo(blocks: &[Block]) -> Vec<u64> {
 pub const SILENCE_DB: f64 = -50.0;
 pub const SILENCE_SECONDS: f64 = 10.0;
 
-fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str, tick: &mut SlowTick) {
+fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &str, tick: &mut SlowTick) {
     let us = |t: Instant| t.elapsed().as_micros() as u64;
     let p = &b.p;
     let rs = r.rs.get_or_insert_with(|| RecState {
-        rec: None, counter: 0, silent_frames: 0, silent_state: false, finished: false,
+        rec: None, unwritten: 0, failed: None, counter: 0, silent_frames: 0, silent_state: false, finished: false,
         last_split_req: p.num("split_req", 0.0), elapsed_total: 0.0, file_started: false,
     });
     let status_key = b.id;
@@ -983,7 +1102,7 @@ fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str, ti
     let req = p.num("split_req", 0.0);
     if req != rs.last_split_req {
         rs.last_split_req = req;
-        if let Some(rec) = rs.rec.take() { { let t = Instant::now(); end_file(sh, b.id, rec); tick.close += us(t); } }
+        if let Some(rec) = rs.rec.take() { { let t = Instant::now(); drop(rec); tick.close += us(t); } }
     }
 
     // silence handling
@@ -997,8 +1116,8 @@ fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str, ti
         let long_silence = rs.silent_frames >= needed;
         match p.num("silence_action", 1.0) as i32 {
             1 => { rs.silent_state = long_silence; }
-            2 => { if long_silence { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); end_file(sh, b.id, rec); tick.close += us(t); } } rs.silent_state = true; } else if peak >= thr { rs.silent_state = false; } }
-            3 => { if long_silence && rs.file_started { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); end_file(sh, b.id, rec); tick.close += us(t); } } rs.finished = true; } }
+            2 => { if long_silence { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); drop(rec); tick.close += us(t); } } rs.silent_state = true; } else if peak >= thr { rs.silent_state = false; } }
+            3 => { if long_silence && rs.file_started { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); drop(rec); tick.close += us(t); } } rs.finished = true; } }
             _ => {}
         }
     } else { rs.silent_state = false; rs.silent_frames = 0; }
@@ -1010,22 +1129,34 @@ fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str, ti
     } else if rs.silent_state {
         state = "silent";
     } else {
+        // a file that could not be opened (its writer says so): the error stays, and opening is tried again in 2 s
+        if let Some(e) = rs.rec.as_ref().and_then(|rec| rec.error()) {
+            (rs.rec, rs.failed) = (None, Some(Instant::now()));
+            rs.counter -= 1;
+            sh.rec.lock().unwrap().insert(status_key, RecStatus { state: format!("error: {e}"), ..Default::default() });
+            return;
+        }
         if rs.rec.is_none() {
+            if rs.failed.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return; }
             rs.counter += 1;
             let t = Instant::now();
-            let opened = open_recording(b, session, rs.counter, sh.session_rate.load(Ordering::Relaxed));
+            (rs.rec, rs.failed, rs.file_started) = (Some(RecFile::open(sh, b, session, rs.counter)), None, true);
             tick.open += us(t);
-            match opened {
-                Ok(rec) => { rs.rec = Some(rec); rs.file_started = true; }
-                Err(e) => { sh.rec.lock().unwrap().insert(status_key, RecStatus { state: format!("error: {e}"), ..Default::default() }); return; }
-            }
         }
-        if let Some(rec) = rs.rec.as_mut() { let t = Instant::now(); write_frames(rec, input, depth, p.num("dither", 0.0) as i32); tick.write += us(t); }
+        if let Some(rec) = rs.rec.as_mut() {
+            let t = Instant::now();
+            if !rec.send(input, depth, p.num("dither", 0.0) as i32) {
+                rs.unwritten += input.len() as u64;
+                sh.unwritten.fetch_add(input.len() as u64, Ordering::Relaxed);
+            }
+            sh.most_queued.fetch_max(rec.queued(), Ordering::Relaxed);
+            tick.write += us(t);
+        }
         // file limits
         let (mut split_now, mut stop_now) = (false, false);
         if let Some(rec) = rs.rec.as_ref() {
             let secs = rec.frames as f64 / SR as f64;
-            let mb = rec.bytes as f64 / 1_048_576.0;
+            let mb = rec.bytes() as f64 / 1_048_576.0;
             if p.num("split_on", 0.0) > 0.5 {
                 let (is_t, amt) = limit_frames(&p.text("split_unit", "space*1"), p.num("split_size", 5.0));
                 split_now = if is_t { secs >= amt } else { mb >= amt };
@@ -1038,12 +1169,12 @@ fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str, ti
             }
         }
         if split_now || stop_now {
-            if let Some(rec) = rs.rec.take() { { let t = Instant::now(); end_file(sh, b.id, rec); tick.close += us(t); } }
+            if let Some(rec) = rs.rec.take() { { let t = Instant::now(); drop(rec); tick.close += us(t); } }
             if stop_now { rs.finished = true; state = "finished"; }
         }
     }
     let (file, secs, bytes) = match rs.rec.as_ref() {
-        Some(r) => (r.path.clone(), r.frames as f64 / SR as f64, r.bytes),
+        Some(r) => (r.path(), r.frames as f64 / SR as f64, r.bytes()),
         None => (String::new(), 0.0, 0),
     };
     let mut g = sh.rec.lock().unwrap();
@@ -1054,11 +1185,92 @@ fn record(sh: &Shared, b: &Block, r: &mut Rt, input: &[Frame], session: &str, ti
         bytes: if rs.rec.is_some() { bytes } else { old.bytes },
         state: state.to_string(),
     });
+    drop(g);
+    // sound that was lost is said on the recorder, and stays said
+    if let Some(note) = loss_note(sh.skipped_us.load(Ordering::Relaxed), rs.unwritten) { sh.errors.lock().unwrap().insert(b.id, note); }
     let _ = lin_to_db(1.0);
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slow_writer_never_holds_the_audio_thread_and_what_does_not_fit_is_counted() {
+        // a writer that takes 20 ms for every block (a disk that cannot keep up) and a queue of 10 blocks
+        let closing: Closing = Default::default();
+        let got: Arc<Mutex<Vec<f32>>> = Default::default();
+        let g = got.clone();
+        let mut rec = RecFile::start(&closing, 10, move |rx, _| {
+            for (data, _, _) in rx { std::thread::sleep(Duration::from_millis(20)); g.lock().unwrap().push(data[0][0]); }
+        });
+        let t = Instant::now();
+        let mut slowest = Duration::ZERO;
+        for i in 0..100 {
+            let one = Instant::now();
+            rec.send(&vec![[i as f32; 2]; CHUNK], 16, 0);
+            slowest = slowest.max(one.elapsed());
+        }
+        // the audio thread handed 100 blocks over without waiting for the writer once
+        assert!(slowest < Duration::from_millis(10) && t.elapsed() < Duration::from_millis(15), "a send took {slowest:?}, the hundred {:?}", t.elapsed());
+        let (sent, lost) = (rec.frames / CHUNK as u64, rec.lost / CHUNK as u64);
+        assert_eq!(sent + lost, 100);
+        assert!((10..=12).contains(&sent), "{sent} blocks fit in a queue of 10");
+        // finishing does not wait either; the writer writes what it was given, in order, and nothing else
+        let t = Instant::now();
+        drop(rec);
+        assert!(t.elapsed() < Duration::from_millis(10));
+        for h in std::mem::take(&mut *closing.lock().unwrap()) { h.join().unwrap(); }
+        let got = got.lock().unwrap().clone();
+        assert_eq!(got.len() as u64, sent);
+        assert!(got.windows(2).all(|w| w[1] > w[0]) && got[0] == 0.0, "{got:?}");
+        // and the person is told how much
+        let note = loss_note(0, lost * CHUNK as u64).unwrap();
+        assert!(note.contains("0.9") && loss_note(0, 0).is_none(), "{note}");
+        assert!(loss_note(250_000, 0).unwrap().contains("0.3") || loss_note(250_000, 0).unwrap().contains("0.2"));
+    }
+
+    #[test]
+    fn a_writer_that_stops_for_a_while_loses_nothing() {
+        // the disk does not answer for 300 ms, once (what the measurements showed: one write of 200 ms), with the real queue
+        let closing: Closing = Default::default();
+        let got: Arc<Mutex<Vec<f32>>> = Default::default();
+        let g = got.clone();
+        let mut rec = RecFile::start(&closing, WRITER_BLOCKS, move |rx, _| {
+            for (n, (data, _, _)) in rx.into_iter().enumerate() {
+                if n == 20 { std::thread::sleep(Duration::from_millis(300)); }
+                g.lock().unwrap().push(data[0][0]);
+            }
+        });
+        for i in 0..100 {
+            assert!(rec.send(&vec![[i as f32; 2]; CHUNK], 16, 0));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rec.lost, 0);
+        drop(rec);
+        for h in std::mem::take(&mut *closing.lock().unwrap()) { h.join().unwrap(); }
+        assert_eq!(*got.lock().unwrap(), (0..100).map(|i| i as f32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_recording_is_whole_when_the_engine_ends() {
+        // the engine with a tone into a recorder: the file is finished by its writer before the engine is gone
+        let dir = test_home().join("writer");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = crate::model::Session::new("Writer");
+        let (a, r) = (s.add_block("test_tone", 2.0, 2.0), s.add_block("recorder", 8.0, 2.0));
+        s.connect(a, r);
+        for b in s.blocks.iter_mut() { if b.id == r { b.p.set_text("folder", &dir.to_string_lossy()); b.p.set_text("file_name", "inteiro"); b.p.set_text("format", "WAV"); } }
+        let eng = Engine::start(s.blocks.clone(), &s.name);
+        std::thread::sleep(Duration::from_millis(600));
+        let sh = eng.shared.clone();
+        drop(eng);
+        let reader = hound::WavReader::open(dir.join("inteiro.wav")).expect("the file is there and whole");
+        let frames = reader.duration();
+        assert!((24_000..=33_600).contains(&frames), "{frames} frames in 0.6 s");
+        assert_eq!(sh.unwritten.load(Ordering::Relaxed), 0);
+        assert_eq!(sh.events.lock().unwrap().len(), 1, "the file was reported as finished");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn program_sound_and_input_are_mixed_or_split_between_channels() {
         let app = vec![[0.5f32, 0.3]; 4];

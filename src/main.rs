@@ -4,6 +4,7 @@ mod dsp;
 mod engine;
 mod gui;
 mod i18n;
+mod jitter;
 mod ladspa;
 mod media;
 mod meter;

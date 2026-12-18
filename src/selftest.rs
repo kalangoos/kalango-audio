@@ -6,14 +6,16 @@ use crate::model::*;
 pub fn selftest(dir: &str) {
     let mut s = Session::new("Self Test");
     let app = std::env::var("KALANGO_AUDIO_SELFTEST_APP").ok();
-    let a = s.add_block(if app.is_some() { "app_source" } else { "test_tone" }, 2.0, 2.0);
+    // (KALANGO_AUDIO_SELFTEST_DEVICE: record an input device, by its ALSA name, instead)
+    let device = std::env::var("KALANGO_AUDIO_SELFTEST_DEVICE").ok();
+    let a = s.add_block(if device.is_some() { "device_input" } else if app.is_some() { "app_source" } else { "test_tone" }, 2.0, 2.0);
     let v = s.add_block("volume", 8.0, 2.0);
     let e = s.add_block("graphic_eq", 14.0, 2.0);
     let r = s.add_block("recorder", 20.0, 2.0);
     s.connect(a, v); s.connect(v, e); s.connect(e, r);
     for b in s.blocks.iter_mut() {
         if b.id == v { b.p.set("gain", 1.0); b.p.set("boost", 1.0); }
-        if b.id == a { b.p.set("level", 0.9); if let Some(n) = &app { b.p.set_text("app", n); } }
+        if b.id == a { b.p.set("level", 0.9); if let Some(n) = &app { b.p.set_text("app", n); } if let Some(d) = &device { b.p.set_text("device", d); } }
         if b.id == r { b.p.set_text("folder", dir); b.p.set_text("file_name", "selftest %name %counter"); b.p.set_text("format", "WAV"); }
     }
     let eng = Engine::start(s.blocks.clone(), &s.name);
@@ -22,18 +24,23 @@ pub fn selftest(dir: &str) {
     std::thread::sleep(std::time::Duration::from_millis(secs.map(|v| (v * 1000.0) as u64).unwrap_or(if app.is_some() { 5000 } else { 2500 })));
     let st = eng.shared.rec.lock().unwrap().clone();
     for (k, v) in st { println!("recorder {k}: {} {:.2}s {} bytes {}", v.state, v.seconds, v.bytes, v.file); }
-    let (slow, skipped) = (eng.shared.slow.lock().unwrap().clone(), eng.shared.skipped_us.load(std::sync::atomic::Ordering::Relaxed));
-    println!("engine: skipped {:.1} ms of sound, {} slow passes", skipped as f64 / 1000.0, slow.len());
-    for t in slow.iter().filter(|t| t.total > 100_000 || t.late > 100_000) {
+    let sh = eng.shared.clone();
+    drop(eng);
+    let load = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+    let slow = sh.slow.lock().unwrap().clone();
+    println!("engine: skipped {:.1} ms of sound, {} slow passes", load(&sh.skipped_us) as f64 / 1000.0, slow.len());
+    for t in slow.iter().filter(|t| t.total > 50_000 || t.late > 50_000).take(12) {
         println!("  slow pass at {:.2} s: started {:.1} ms late, took {:.1} ms (locks {:.1}, capture {:.1}, open {:.1}, write {:.1}, close {:.1}, sinks {:.1}, effects {:.1})",
             t.at_ms as f64 / 1000.0, t.late as f64 / 1000.0, t.total as f64 / 1000.0, t.locks as f64 / 1000.0, t.capture as f64 / 1000.0, t.open as f64 / 1000.0,
             t.write as f64 / 1000.0, t.close as f64 / 1000.0, t.sinks as f64 / 1000.0, t.dsp as f64 / 1000.0);
     }
-    drop(eng);
-    if app.is_some() {
-        let c = crate::audio::capture_stats();
+    println!("writer: {} frames not written, the slowest write took {:.1} ms, at most {} blocks waited", load(&sh.unwritten), load(&sh.slowest_write_us) as f64 / 1000.0, load(&sh.most_queued));
+    for (k, e) in sh.errors.lock().unwrap().iter() { println!("block {k} says: {e}"); }
+    if app.is_some() || device.is_some() {
+        let c = crate::jitter::capture_stats();
         let ms = |frames: u64, ticks: u64| if ticks == 0 { 0.0 } else { frames as f64 / ticks as f64 / 48.0 };
-        println!("capture: {} blocks, ran dry {} times ({} frames of silence put in), {} frames thrown away, {:.1} ms waiting on average", c.blocks, c.dry, c.padded, c.trimmed, ms(c.depth, c.blocks));
+        println!("capture: {} blocks, ran dry {} times ({} frames of silence put in), {} frames dropped for time the engine skipped, {} for a full queue, {} blocks resampled (at most {} ppm), {:.1} ms waiting on average",
+            c.blocks, c.dry, c.padded, c.skipped, c.overflow, c.tuned, c.most_ppm, ms(c.depth, c.blocks));
     }
 }
 

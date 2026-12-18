@@ -16,6 +16,8 @@
  "This would play the computer’s sound again on top of itself": "Isso tocaria o som do computador de novo por cima dele mesmo",
  "Video call (Zoom, Skype, Teams…)": "Chamada de vídeo (Zoom, Skype, Teams…)",
  "Waiting for “{app}” to play some sound": "Esperando “{app}” tocar algum som",
+ "The computer could not keep up: {secs} s of sound were skipped": "O computador não deu conta: {secs} s de som foram pulados",
+ "The disk could not keep up: {secs} s of sound were not recorded": "O disco não deu conta: {secs} s de som não foram gravados",
  "could not create the folder: {err}": "não foi possível criar a pasta: {err}",
  "could not move “{path}” to the trash": "não foi possível mover “{path}” para a lixeira",
  "could not transcribe: {err}": "não deu para transcrever: {err}",

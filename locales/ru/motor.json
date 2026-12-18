@@ -16,6 +16,8 @@
  "This would play the computer’s sound again on top of itself": "Звук компьютера снова воспроизводился бы поверх самого себя",
  "Video call (Zoom, Skype, Teams…)": "Видеозвонок (Zoom, Skype, Teams…)",
  "Waiting for “{app}” to play some sound": "Ожидание звука от «{app}»",
+ "The computer could not keep up: {secs} s of sound were skipped": "Компьютер не успевал: пропущено {secs} с звука",
+ "The disk could not keep up: {secs} s of sound were not recorded": "Диск не успевал: не записано {secs} с звука",
  "could not create the folder: {err}": "не удалось создать папку: {err}",
  "could not move “{path}” to the trash": "не удалось переместить «{path}» в корзину",
  "could not transcribe: {err}": "не удалось расшифровать: {err}",
