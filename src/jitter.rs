@@ -52,14 +52,20 @@ pub fn capture_stats() -> CaptureStats {
 /// CATCH_UP_US). What does not fit is counted (`overflow`).
 pub const QUEUE_FRAMES: usize = 144_000;
 
-/// Puts captured frames in a stream's queue, for the thread that reads them.
-pub fn push(q: &mut VecDeque<Frame>, frames: impl Iterator<Item = Frame>) {
+/// Puts captured frames in a stream's queue, for the thread that reads them. Returns how many frames did not fit (the
+/// oldest ones, thrown away): sound that is lost, and that the person is told about.
+pub fn push(q: &mut VecDeque<Frame>, frames: impl Iterator<Item = Frame>) -> u64 {
     q.extend(frames);
-    if q.len() > QUEUE_FRAMES {
-        count(5, (q.len() - QUEUE_FRAMES) as u64);
-        q.drain(..q.len() - QUEUE_FRAMES);
-    }
+    if q.len() <= QUEUE_FRAMES { return 0; }
+    let over = q.len() - QUEUE_FRAMES;
+    count(5, over as u64);
+    q.drain(..over);
+    over as u64
 }
+
+/// Silence shorter than this in the middle of a stream's sound is a hole (the sound did not arrive in time); longer than
+/// this, the program stopped playing, which is not a loss.
+pub const HOLE_US: u64 = 1_000_000;
 
 // ---------------- the engine's clock ----------------
 
@@ -174,11 +180,16 @@ pub struct Jitter {
     frac: f64,
     /// the frames just read, for the interpolation (the newest last)
     past: [Frame; HALF - 1],
+    /// the queue ran dry: when, and the frames of silence given since
+    hole: Option<(u64, u64)>,
+    /// frames of silence given where sound should have been (holes shorter than HOLE_US), for whoever tells the person;
+    /// taken with `std::mem::take`
+    pub lost: u64,
 }
 
 impl Default for Jitter {
     fn default() -> Jitter {
-        Jitter { primed: false, seen: 0, last_us: 0, burst: 0, low: usize::MAX, pulls: 0, want: None, level: 0.0, rate: 0.0, toward: 1.0, frac: 0.0, past: [[0.0; 2]; HALF - 1] }
+        Jitter { primed: false, seen: 0, last_us: 0, burst: 0, low: usize::MAX, pulls: 0, want: None, level: 0.0, rate: 0.0, toward: 1.0, frac: 0.0, past: [[0.0; 2]; HALF - 1], hole: None, lost: 0 }
     }
 }
 
@@ -201,9 +212,12 @@ impl Jitter {
         if !self.primed {
             if q.len() < self.target() + n + HALF + 1 {
                 self.seen = q.len();
+                if let Some((_, silent)) = self.hole.as_mut() { *silent += n as u64; }
                 return 0;
             }
             self.primed = true;
+            // (the sound is back: if it was away for a short while, that silence was a hole in it)
+            if let Some((since, silent)) = self.hole.take() { if now_us.saturating_sub(since) <= HOLE_US { self.lost += silent; } }
             (self.low, self.pulls, self.want, self.rate, self.frac) = (usize::MAX, 0, None, 0.0, 0.0);
         }
         count(0, 1);
@@ -218,6 +232,7 @@ impl Jitter {
             for (o, f) in out.iter_mut().zip(q.drain(..give)) { o[0] += f[0]; o[1] += f[1]; }
             count(1, 1);
             count(2, (n - give) as u64);
+            self.hole = Some((now_us, (n - give) as u64));
             (self.primed, self.frac, self.rate) = (false, 0.0, 0.0);
             give
         } else {

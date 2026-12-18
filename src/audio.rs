@@ -5,7 +5,7 @@ use crate::jitter::{self, Jitter};
 use libloading::Library;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -75,6 +75,9 @@ pub struct Stream {
     readers: Option<Readers>,
     /// a device being captured: the buffer in front of `queue` (crate::jitter)
     jitter: Mutex<Jitter>,
+    /// frames of captured sound that were lost and not yet told to the engine (`take_lost`): thrown away because a queue
+    /// was full, or silence given where the sound did not arrive in time
+    lost: Arc<AtomicU64>,
 }
 
 type Readers = Arc<Mutex<Vec<(String, Reader, Jitter)>>>;
@@ -89,11 +92,19 @@ impl Stream {
                 for (_, r, jitter) in readers.lock().unwrap().iter_mut() {
                     let mut q = r.queue.lock().unwrap();
                     if r.alive.load(Ordering::SeqCst) { jitter.pull(&mut q, out, now_us); } else { jitter.drain(&mut q, out); }
+                    self.lost.fetch_add(std::mem::take(&mut jitter.lost), Ordering::Relaxed);
                 }
             }
-            None => { self.jitter.lock().unwrap().pull(&mut self.queue.lock().unwrap(), out, now_us); }
+            None => {
+                let mut jitter = self.jitter.lock().unwrap();
+                jitter.pull(&mut self.queue.lock().unwrap(), out, now_us);
+                self.lost.fetch_add(std::mem::take(&mut jitter.lost), Ordering::Relaxed);
+            }
         }
     }
+
+    /// Frames of this capture's sound lost since the last call (see `lost`).
+    pub fn take_lost(&self) -> u64 { self.lost.swap(0, Ordering::Relaxed) }
 
     /// The engine skipped this many frames of time (it was too far behind to make up for it): the capture throws the
     /// same sound away, so what follows is where it would be.
@@ -108,7 +119,8 @@ impl Stream {
         let queue: Queue = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
-        let (q, s, e, dev) = (queue.clone(), stop.clone(), error.clone(), device.to_string());
+        let lost = Arc::new(AtomicU64::new(0));
+        let (q, s, e, dev, lo) = (queue.clone(), stop.clone(), error.clone(), device.to_string(), lost.clone());
         let handle = std::thread::spawn(move || {
             let pcm = match open(&dev, capture) {
                 Ok(p) => p,
@@ -120,9 +132,10 @@ impl Stream {
                 unsafe {
                     if capture {
                         let n = (a.readi)(pcm.0, buf.as_mut_ptr() as *mut c_void, CHUNK as c_ulong);
-                        if n < 0 { (a.recover)(pcm.0, n as c_int, 1); continue; }
+                        // (an overrun: the device threw sound away, and does not say how much. One block at least)
+                        if n < 0 { (a.recover)(pcm.0, n as c_int, 1); lo.fetch_add(CHUNK as u64, Ordering::Relaxed); continue; }
                         let mut g = q.lock().unwrap();
-                        jitter::push(&mut g, (0..n as usize).map(|i| [buf[2 * i], buf[2 * i + 1]]));
+                        lo.fetch_add(jitter::push(&mut g, (0..n as usize).map(|i| [buf[2 * i], buf[2 * i + 1]])), Ordering::Relaxed);
                     } else {
                         {
                             let mut g = q.lock().unwrap();
@@ -139,7 +152,7 @@ impl Stream {
             }
             unsafe { (a.close)(pcm.0); }
         });
-        Stream { queue, stop, error, handle: Some(handle), readers: None, jitter: Mutex::new(Jitter::default()) }
+        Stream { queue, stop, error, handle: Some(handle), readers: None, jitter: Mutex::new(Jitter::default()), lost }
     }
 }
 
@@ -370,6 +383,9 @@ mod tests {
     }
 }
 
+/// How many times the programs' streams were searched for (each one runs a `pw-dump`), for the self-test.
+pub static SCANS: AtomicU64 = AtomicU64::new(0);
+
 /// pw-record reading one program stream into a queue.
 struct Reader {
     queue: Queue,
@@ -379,10 +395,22 @@ struct Reader {
     /// the two always kills pw-record, so `stop` never waits for a process nobody told to end.
     quit: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// when it started, and whether its end was already seen by the search (start_app)
+    born: std::time::Instant,
+    noted: bool,
 }
 
+/// How long to wait before reading again a stream whose reader ended right after starting, `fails` times in a row:
+/// 0.4 s, 0.8 s, 1.6 s ... up to 10 s. (Without this a stream that cannot be read was tried ten times a second.)
+fn retry_after(fails: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((200u64 << fails.min(10)).min(10_000))
+}
+
+/// A reader that ended this soon after starting did not get to read: the next try waits (`retry_after`).
+const DIED_ON_OPENING: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl Reader {
-    fn start(serial: &str) -> Reader {
+    fn start(serial: &str, lost: Arc<AtomicU64>) -> Reader {
         use std::io::Read;
         let queue: Queue = Arc::new(Mutex::new(VecDeque::new()));
         let pid = Arc::new(std::sync::atomic::AtomicI32::new(0));
@@ -408,7 +436,8 @@ impl Reader {
                             // (a read may end in the middle of a frame: the rest of it comes with the next)
                             let have = held + n;
                             let whole = have - have % 8;
-                            jitter::push(&mut q.lock().unwrap(), buf[..whole].chunks_exact(8).map(|c| [f32::from_le_bytes([c[0], c[1], c[2], c[3]]), f32::from_le_bytes([c[4], c[5], c[6], c[7]])]));
+                            let over = jitter::push(&mut q.lock().unwrap(), buf[..whole].chunks_exact(8).map(|c| [f32::from_le_bytes([c[0], c[1], c[2], c[3]]), f32::from_le_bytes([c[4], c[5], c[6], c[7]])]));
+                            lost.fetch_add(over, Ordering::Relaxed);
                             buf.copy_within(whole..have, 0);
                             held = have - whole;
                         }
@@ -419,7 +448,7 @@ impl Reader {
             let _ = child.wait();
             a.store(false, Ordering::SeqCst);
         });
-        Reader { queue, pid, alive, quit, handle: Some(handle) }
+        Reader { queue, pid, alive, quit, handle: Some(handle), born: std::time::Instant::now(), noted: false }
     }
     /// Tells pw-record to end, without waiting for it.
     fn end(&self) {
@@ -433,8 +462,37 @@ impl Reader {
     }
 }
 
-/// `pw-dump --monitor` writes something whenever the sound graph changes (a program starts or stops playing): that is
-/// when to look for the program's streams, instead of once a second. If it cannot run, the look once a second remains.
+/// What one update of `pw-dump --monitor` means for the search of the programs' streams: true when a stream a program
+/// plays (a Stream/Output/Audio node, as `list_apps` lists them) appeared, went away or became another one. `known` is
+/// what was seen so far (id -> serial). Everything else in the graph is not a reason to search, and most of all not
+/// what the search itself causes: each `pw-dump` it runs comes and goes as a client, and each reader is a
+/// Stream/Input/Audio node with its links. Reacting to those made the search trigger itself, ten times a second.
+pub(crate) fn graph_event(known: &mut std::collections::HashMap<u64, String>, update: &serde_json::Value) -> bool {
+    let mut changed = false;
+    for o in update.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        let Some(id) = o["id"].as_u64() else { continue };
+        // (an object that went away comes with its id and no info)
+        if o["info"].is_null() { changed |= known.remove(&id).is_some(); continue; }
+        let p = &o["info"]["props"];
+        if p["media.class"].as_str() != Some("Stream/Output/Audio") { continue; }
+        let node = p["node.name"].as_str().unwrap_or("");
+        if node.contains("kalango-audio") || node.contains("kalango_audio") { continue; }
+        let serial = p["object.serial"].to_string();
+        if known.insert(id, serial.clone()).as_ref() != Some(&serial) { changed = true; }
+    }
+    changed
+}
+
+/// Whether to search for the programs' streams now: once a second anyway, and sooner when the graph said a stream came
+/// or went or a reader ended (`pending`), but then no more often than every 100 ms, and every 500 ms once `quick`
+/// searches in a row were made that way (a graph that keeps changing costs two searches a second, not ten).
+pub(crate) fn scan_due(since_ms: u128, pending: bool, quick: u32) -> bool {
+    since_ms > 1000 || (pending && since_ms > if quick >= 2 { 500 } else { 100 })
+}
+
+/// `pw-dump --monitor` writes the objects of the sound graph that changed, as they change: when one of them is a
+/// program's stream (`graph_event`) it is time to look for the program's streams, instead of waiting for the look once
+/// a second. If it cannot run, the look once a second remains.
 struct Watch {
     changed: Arc<AtomicBool>,
     pid: Arc<std::sync::atomic::AtomicI32>,
@@ -444,7 +502,7 @@ struct Watch {
 
 impl Watch {
     fn start() -> Watch {
-        use std::io::Read;
+        use std::io::BufRead;
         let (changed, pid, quit) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicI32::new(0)), Arc::new(AtomicBool::new(false)));
         let (c, p, qt) = (changed.clone(), pid.clone(), quit.clone());
         let handle = std::thread::spawn(move || {
@@ -452,9 +510,19 @@ impl Watch {
             let Ok(mut child) = child else { return };
             p.store(child.id() as i32, Ordering::SeqCst);
             if qt.load(Ordering::SeqCst) { let _ = child.kill(); }
-            if let Some(mut out) = child.stdout.take() {
-                let mut buf = [0u8; 4096];
-                while matches!(out.read(&mut buf), Ok(n) if n > 0) { c.store(true, Ordering::SeqCst); }
+            if let Some(out) = child.stdout.take() {
+                // each update is a JSON array that ends with a "]" at the start of a line
+                let (mut known, mut text) = (std::collections::HashMap::new(), String::new());
+                for line in std::io::BufReader::new(out).lines() {
+                    let Ok(line) = line else { break };
+                    let end = line.starts_with(']');
+                    if text.len() < 64 << 20 { text.push_str(&line); text.push('\n'); }
+                    if !end { continue; }
+                    if let Ok(update) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if graph_event(&mut known, &update) { c.store(true, Ordering::SeqCst); }
+                    }
+                    text.clear();
+                }
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -475,30 +543,46 @@ impl Drop for Watch {
 
 impl Stream {
     /// Capture what one program (or every browser, or everything) is playing. This thread only finds the program's streams
-    /// and starts or stops a reader for each: when the sound graph changes (Watch), when a reader ended, and once a
-    /// second anyway. Listing the streams takes longer than a block lasts, so the engine never waits for it: it takes the
-    /// sound with `take`.
+    /// and starts or stops a reader for each: when a program's stream comes or goes (Watch), when a reader ended, and
+    /// once a second anyway (`scan_due`). Listing the streams takes longer than a block lasts, so the engine never waits
+    /// for it: it takes the sound with `take`.
     pub fn start_app(want: &str) -> Stream {
         let queue: Queue = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
         let readers: Readers = Arc::new(Mutex::new(vec![]));
-        let (s, e, rd, want) = (stop.clone(), error.clone(), readers.clone(), want.to_string());
+        let lost = Arc::new(AtomicU64::new(0));
+        let (s, e, rd, want, lo) = (stop.clone(), error.clone(), readers.clone(), want.to_string(), lost.clone());
         let handle = std::thread::spawn(move || {
             let watch = Watch::start();
             let mut last_scan = std::time::Instant::now() - std::time::Duration::from_secs(5);
-            let mut pending = false;
+            let (mut pending, mut quick) = (false, 0u32);
+            // streams whose reader ended right after starting: how many times in a row, and when to try again
+            let mut retry: std::collections::HashMap<String, (u32, std::time::Instant)> = Default::default();
             while !s.load(Ordering::Relaxed) {
-                pending |= watch.changed.swap(false, Ordering::SeqCst) || rd.lock().unwrap().iter().any(|(_, r, _)| !r.alive.load(Ordering::SeqCst));
+                pending |= watch.changed.swap(false, Ordering::SeqCst) || rd.lock().unwrap().iter().any(|(_, r, _)| !r.noted && !r.alive.load(Ordering::SeqCst));
                 let since = last_scan.elapsed().as_millis();
-                if since > 1000 || (pending && since > 100) {
+                if scan_due(since, pending, quick) {
+                    quick = if pending { quick + 1 } else { 0 };
                     (last_scan, pending) = (std::time::Instant::now(), false);
+                    SCANS.fetch_add(1, Ordering::Relaxed);
                     let found: Vec<AppInfo> = list_apps().into_iter().filter(|a| app_matches(&want, a)).collect();
+                    for (ser, r, _) in rd.lock().unwrap().iter_mut() {
+                        if r.noted || r.alive.load(Ordering::SeqCst) { continue; }
+                        r.noted = true;
+                        if r.born.elapsed() < DIED_ON_OPENING {
+                            let fails = retry.get(ser).map_or(0, |(n, _)| *n) + 1;
+                            retry.insert(ser.clone(), (fails, std::time::Instant::now() + retry_after(fails)));
+                        } else { retry.remove(ser); }
+                    }
+                    retry.retain(|ser, _| found.iter().any(|a| &a.serial == ser));
+                    let now = std::time::Instant::now();
                     // (a reader is started and stopped outside the lock: the engine never waits for a process. A stream
                     // whose reader ended while it still plays gets a new one)
                     let have: Vec<String> = rd.lock().unwrap().iter().filter(|(_, r, _)| r.alive.load(Ordering::SeqCst)).map(|(ser, _, _)| ser.clone()).collect();
                     let new: Vec<(String, Reader, Jitter)> =
-                        found.iter().filter(|a| !have.contains(&a.serial)).map(|a| (a.serial.clone(), Reader::start(&a.serial), Jitter::default())).collect();
+                        found.iter().filter(|a| !have.contains(&a.serial) && retry.get(&a.serial).is_none_or(|(_, at)| now >= *at))
+                            .map(|a| (a.serial.clone(), Reader::start(&a.serial, lo.clone()), Jitter::default())).collect();
                     // (a stream that went away stays until the engine took its last sound: its reader is told to end, and
                     // leaves the list with the queue empty)
                     let (gone, none) = {
@@ -519,7 +603,7 @@ impl Stream {
             }
             for (_, mut r, _) in std::mem::take(&mut *rd.lock().unwrap()) { r.stop(); }
         });
-        Stream { queue, stop, error, handle: Some(handle), readers: Some(readers), jitter: Mutex::new(Jitter::default()) }
+        Stream { queue, stop, error, handle: Some(handle), readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost }
     }
 }
 

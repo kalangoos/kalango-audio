@@ -18,6 +18,8 @@
  "Waiting for “{app}” to play some sound": "Warten, bis „{app}“ Ton abspielt",
  "The computer could not keep up: {secs} s of sound were skipped": "Der Computer kam nicht hinterher: {secs} s Ton wurden übersprungen",
  "The disk could not keep up: {secs} s of sound were not recorded": "Der Datenträger kam nicht hinterher: {secs} s Ton wurden nicht aufgenommen",
+ "The sound source could not keep up: {secs} s of sound were lost": "Die Tonquelle kam nicht hinterher: {secs} s Ton gingen verloren",
+ "could not write the file: {err}": "Datei konnte nicht geschrieben werden: {err}",
  "could not create the folder: {err}": "Ordner konnte nicht erstellt werden: {err}",
  "could not move “{path}” to the trash": "„{path}“ konnte nicht in den Papierkorb verschoben werden",
  "could not transcribe: {err}": "Transkription nicht möglich: {err}",

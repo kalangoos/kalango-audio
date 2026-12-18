@@ -5,8 +5,8 @@ use crate::dsp::{db_to_lin, lin_to_db, Dsp, Frame, SR};
 use crate::media::Tags;
 use crate::model::{is_source, Block};
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,10 @@ pub struct Shared {
     pub most_queued: std::sync::atomic::AtomicU64,
     /// the threads still finishing a file (the engine waits for them when it ends)
     closing: Closing,
+    /// blocks waiting for all the writers of this engine together (ALL_WRITERS_BLOCKS)
+    writers_queued: Arc<AtomicU64>,
+    /// frames of captured sound lost before they reached the engine (a full queue, a hole): Stream::take_lost
+    pub capture_lost: AtomicU64,
 }
 
 type Closing = Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>;
@@ -106,9 +110,56 @@ impl Drop for Engine {
 
 // ---------------- recording ----------------
 
+/// The file of a recording. In the tests a file can be given a size it cannot grow past, which is what a full disk does:
+/// writing past it fails with "no space left", writing over what is there still works.
+struct Out {
+    f: std::fs::File,
+    #[cfg(test)]
+    limit: u64,
+    #[cfg(test)]
+    at: u64,
+}
+
+/// (tests: files whose path contains the text cannot grow past the size)
+#[cfg(test)]
+static FULL_AT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+impl Out {
+    fn new(f: std::fs::File, _path: &std::path::Path) -> Out {
+        #[cfg(test)]
+        {
+            let limit = FULL_AT.lock().unwrap().iter().find(|(part, _)| _path.to_string_lossy().contains(part.as_str())).map_or(u64::MAX, |(_, size)| *size);
+            Out { f, limit, at: 0 }
+        }
+        #[cfg(not(test))]
+        Out { f }
+    }
+}
+
+impl Write for Out {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if self.at + b.len() as u64 > self.limit { return Err(std::io::Error::from_raw_os_error(libc::ENOSPC)); }
+        let n = self.f.write(b)?;
+        #[cfg(test)]
+        { self.at += n as u64; }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.f.flush() }
+}
+
+impl Seek for Out {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let at = self.f.seek(to)?;
+        #[cfg(test)]
+        { self.at = at; }
+        Ok(at)
+    }
+}
+
 enum Writer {
-    Wav(hound::WavWriter<BufWriter<std::fs::File>>),
-    Aiff { f: BufWriter<std::fs::File>, frames: u32, bits: u16, rate: u32, channels: u16 },
+    Wav(hound::WavWriter<BufWriter<Out>>),
+    Aiff { f: BufWriter<Out>, frames: u32, bits: u16, rate: u32, channels: u16 },
     Ffmpeg { child: std::process::Child, stdin: Option<std::process::ChildStdin> },
 }
 
@@ -149,7 +200,17 @@ struct Recording {
     channels: u16,
     resamp: Resampler,
     tags: Tags,
+    /// why the file stopped being written (the disk is full, the encoder went away): nothing more is written to it
+    failed: Option<String>,
+    /// frames written since the header last said how long the file is (WAV and AIFF: HEADER_EVERY)
+    since_header: u64,
 }
+
+/// A WAV or AIFF header is brought up to date this often (frames): the file of a recording that was cut short (the
+/// program killed, the power gone, the disk full) is readable up to the last time, instead of saying it is empty.
+const HEADER_EVERY: u64 = SR as u64;
+
+fn write_error(e: impl std::fmt::Display) -> String { trf("could not write the file: {err}", &[("err", e.to_string())]) }
 
 /// A file that has just been finished (it raises the "recording finished" automation event).
 #[derive(Clone, Debug)]
@@ -320,6 +381,40 @@ fn unique_path(dir: &std::path::Path, name: &str, ext: &str) -> std::path::PathB
     p
 }
 
+/// The next free name in the folder, taken by creating the file: two recorders that open at the same moment (each in its
+/// writer's thread, with the same default name) get two files. Looking whether the name exists and creating it later
+/// (unique_path) gave both the same name, and one recording wrote over the other.
+fn reserve_path(dir: &std::path::Path, name: &str, ext: &str) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    let mut i = 1u32;
+    loop {
+        let p = if i == 1 { dir.join(format!("{name}.{ext}")) } else { dir.join(format!("{name} {i}.{ext}")) };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(f) => return Ok((p, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && i < 1_000_000 => i += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn aiff_head(frames: u32, bits: u16, rate: u32, channels: u16) -> Vec<u8> {
+    let data_len = frames * (bits / 8) as u32 * channels as u32;
+    let mut head: Vec<u8> = vec![];
+    head.extend(b"FORM");
+    head.extend((46 + data_len).to_be_bytes());
+    head.extend(b"AIFF");
+    head.extend(b"COMM");
+    head.extend(18u32.to_be_bytes());
+    head.extend(channels.to_be_bytes());
+    head.extend(frames.to_be_bytes());
+    head.extend(bits.to_be_bytes());
+    head.extend(ieee_extended(rate));
+    head.extend(b"SSND");
+    head.extend((8 + data_len).to_be_bytes());
+    head.extend([0u8; 8]);
+    head.truncate(54);
+    head
+}
+
 /// 80-bit IEEE extended float, as AIFF stores its sample rate.
 fn ieee_extended(rate: u32) -> [u8; 10] {
     let mut e = 0u16;
@@ -346,22 +441,23 @@ fn open_recording(b: &Block, session: &str, counter: u32, session_rate: u32) -> 
     let channels = match p.num("q_channels", 0.0) as u16 { 1 => 1, _ => 2 };
     let mut ext = format_ext(&fmt);
     if matches!(fmt.as_str(), "AAC" | "ALAC") && p.num("q_mp4", 0.0) > 0.5 { ext = "mp4"; }
-    let path = unique_path(&dir, if name.is_empty() { tr("Recording") } else { &name }, ext);
+    let (path, file) = reserve_path(&dir, if name.is_empty() { tr("Recording") } else { &name }, ext).map_err(write_error)?;
     let ps = path.to_string_lossy().to_string();
     let depth = p.num("depth", 16.0) as u16;
-    let writer = match fmt.as_str() {
+    let writer = (|| -> Result<Writer, String> { Ok(match fmt.as_str() {
         "WAV" => {
             let spec = hound::WavSpec {
                 channels, sample_rate: rate,
                 bits_per_sample: if depth == 32 { 32 } else if depth == 24 { 24 } else { 16 },
                 sample_format: if depth == 32 { hound::SampleFormat::Float } else { hound::SampleFormat::Int },
             };
-            Writer::Wav(hound::WavWriter::create(&path, spec).map_err(|e| e.to_string())?)
+            Writer::Wav(hound::WavWriter::new(BufWriter::new(Out::new(file, &path)), spec).map_err(write_error)?)
         }
         "AIFF" => {
-            let mut f = BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
-            f.write_all(&[0u8; 54]).map_err(|e| e.to_string())?;
-            Writer::Aiff { f, frames: 0, bits: if depth >= 24 { 24 } else { 16 }, rate, channels }
+            let bits = if depth >= 24 { 24 } else { 16 };
+            let mut f = BufWriter::new(Out::new(file, &path));
+            f.write_all(&aiff_head(0, bits, rate, channels)).map_err(write_error)?;
+            Writer::Aiff { f, frames: 0, bits, rate, channels }
         }
         other => {
             let br = format!("{}k", p.num("bitrate", 256.0) as i32);
@@ -393,15 +489,24 @@ fn open_recording(b: &Block, session: &str, counter: u32, session_rate: u32) -> 
             if other == "MP3" { c.args(["-id3v2_version", "3"]); }
             if ext == "mp4" { c.args(["-movflags", "+frag_keyframe+empty_moov"]); }
             for (k, v) in tags.pairs() { if !v.is_empty() { c.arg("-metadata").arg(format!("{k}={v}")); } }
-            let mut child = c.arg(&path).stdin(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+            // (the name stays reserved by the empty file, which ffmpeg writes over: -y)
+            drop(file);
+            let mut child = c.arg(&path).stdin(std::process::Stdio::piped()).spawn().map_err(write_error)?;
             let stdin = child.stdin.take();
             Writer::Ffmpeg { child, stdin }
         }
-    };
-    Ok(Recording { writer, path: ps, frames: 0, bytes: 0, rng: 0x9E3779B97F4A7C15, err: [0.0; 2], channels, resamp: Resampler::new(48000, rate), tags })
+    }) })();
+    // (a file that could not be started does not stay behind, empty, holding the name)
+    let writer = match writer { Ok(w) => w, Err(e) => { let _ = std::fs::remove_file(&path); return Err(e); } };
+    Ok(Recording { writer, path: ps, frames: 0, bytes: 0, rng: 0x9E3779B97F4A7C15, err: [0.0; 2], channels, resamp: Resampler::new(48000, rate), tags, failed: None, since_header: 0 })
 }
 
 fn write_frames(r: &mut Recording, data: &[Frame], depth: u16, dither: i32) {
+    if r.failed.is_some() { return; }
+    let mut bad: Option<String> = None;
+    r.since_header += data.len() as u64;
+    let header = r.since_header >= HEADER_EVERY;
+    if header { r.since_header = 0; }
     // sound for the files we write ourselves: mix down to mono if asked, then change the sample rate
     let data2: Vec<Frame>;
     let data_ref: &[Frame] = if matches!(r.writer, Writer::Ffmpeg { .. }) { data } else {
@@ -416,7 +521,7 @@ fn write_frames(r: &mut Recording, data: &[Frame], depth: u16, dither: i32) {
             for f in data_ref {
                 for c in 0..channels {
                     let x = f[c].clamp(-1.0, 1.0);
-                    let _ = match depth {
+                    let wrote = match depth {
                         32 => w.write_sample(x),
                         24 => w.write_sample((x * 8388607.0) as i32),
                         _ => {
@@ -435,105 +540,138 @@ fn write_frames(r: &mut Recording, data: &[Frame], depth: u16, dither: i32) {
                             w.write_sample(q as i32)
                         }
                     };
+                    if let Err(e) = wrote { bad.get_or_insert(write_error(e)); }
                 }
+                if bad.is_some() { break; }
             }
+            if header && bad.is_none() { if let Err(e) = w.flush() { bad = Some(write_error(e)); } }
             r.bytes += data_ref.len() as u64 * channels as u64 * (depth.max(16) as u64 / 8);
         }
-        Writer::Aiff { f, frames, bits, .. } => {
+        Writer::Aiff { f, frames, bits, rate, channels: file_channels } => {
             for fr in data_ref {
                 for c in 0..channels {
                     let x = fr[c].clamp(-1.0, 1.0);
-                    if *bits == 24 { let v = ((x * 8388607.0) as i32).to_be_bytes(); let _ = f.write_all(&v[1..]); }
-                    else { let v = (x * 32767.0) as i16; let _ = f.write_all(&v.to_be_bytes()); }
+                    let wrote = if *bits == 24 { let v = ((x * 8388607.0) as i32).to_be_bytes(); f.write_all(&v[1..]) }
+                    else { let v = (x * 32767.0) as i16; f.write_all(&v.to_be_bytes()) };
+                    if let Err(e) = wrote { bad.get_or_insert(write_error(e)); }
                 }
+                if bad.is_some() { break; }
             }
             *frames += data_ref.len() as u32;
+            if header && bad.is_none() {
+                let head = aiff_head(*frames, *bits, *rate, *file_channels);
+                let wrote = f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(&head)).and_then(|_| f.seek(SeekFrom::End(0)));
+                if let Err(e) = wrote { bad = Some(write_error(e)); }
+            }
             r.bytes += data_ref.len() as u64 * channels as u64 * (*bits as u64 / 8);
         }
         Writer::Ffmpeg { stdin, .. } => {
             if let Some(s) = stdin {
                 let mut bytes = Vec::with_capacity(data_ref.len() * 8);
                 for f in data_ref { bytes.extend_from_slice(&f[0].to_le_bytes()); bytes.extend_from_slice(&f[1].to_le_bytes()); }
-                let _ = s.write_all(&bytes);
+                // (the encoder went away: it could not write, or was killed)
+                if let Err(e) = s.write_all(&bytes) { bad = Some(write_error(e)); }
             }
             r.bytes += data_ref.len() as u64 * 4;
         }
     }
     r.frames += data.len() as u64;
+    r.failed = bad;
 }
 
-fn close_recording(r: Recording) {
+/// Closes the file. Says why when it could not be written to the end (what `write_frames` found, or what closing found).
+fn close_recording(r: Recording) -> Option<String> {
+    let mut failed = r.failed;
     match r.writer {
-        Writer::Wav(w) => { let _ = w.finalize(); }
+        // (when this fails the header stays as it was last written, HEADER_EVERY: the file is readable up to there)
+        Writer::Wav(w) => { if let Err(e) = w.finalize() { failed.get_or_insert(write_error(e)); } }
         Writer::Aiff { mut f, frames, bits, rate, channels } => {
-            use std::io::{Seek, SeekFrom};
-            let _ = f.flush();
-            let bytes_per = (bits / 8) as u32 * channels as u32;
-            let data_len = frames * bytes_per;
-            let mut head: Vec<u8> = vec![];
-            head.extend(b"FORM");
-            head.extend((46 + data_len).to_be_bytes());
-            head.extend(b"AIFF");
-            head.extend(b"COMM");
-            head.extend(18u32.to_be_bytes());
-            head.extend(channels.to_be_bytes());
-            head.extend(frames.to_be_bytes());
-            head.extend(bits.to_be_bytes());
-            head.extend(ieee_extended(rate));
-            head.extend(b"SSND");
-            head.extend((8 + data_len).to_be_bytes());
-            head.extend([0u8; 8]);
+            if let Err(e) = f.flush() { failed.get_or_insert(write_error(e)); }
+let head = aiff_head(frames, bits, rate, channels);
             if let Ok(mut file) = f.into_inner() {
-                let _ = file.seek(SeekFrom::Start(0));
-                let _ = file.write_all(&head[..54.min(head.len())]);
+                if let Err(e) = file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(&head)) { failed.get_or_insert(write_error(e)); }
             }
         }
-        Writer::Ffmpeg { mut child, stdin } => {
+                Writer::Ffmpeg { mut child, stdin } => {
             drop(stdin);
-            let _ = child.wait();
+            if !child.wait().is_ok_and(|s| s.success()) { failed.get_or_insert(write_error("ffmpeg")); }
+            // (an encoder that wrote nothing leaves no empty file holding the name)
+            if failed.is_some() && std::fs::metadata(&r.path).is_ok_and(|m| m.len() == 0) { let _ = std::fs::remove_file(&r.path); }
         }
     }
+    failed
 }
 
-/// A recorder's writer holds this many blocks (30 s of sound, 11 MB) while the disk or the encoder is busy.
+/// A recorder's writer holds this many blocks (30 s of sound, 11 MB) while the disk or the encoder is busy, and all the
+/// writers of an engine together this many (2 minutes, 46 MB), however many recorders there are. A block that does not
+/// fit is lost, counted and told to the person.
 pub const WRITER_BLOCKS: usize = 3000;
+pub const ALL_WRITERS_BLOCKS: u64 = 12_000;
 
 /// What a file's writer says back to the engine.
 #[derive(Default)]
 struct FileStatus {
     path: Mutex<String>,
-    bytes: std::sync::atomic::AtomicU64,
+    bytes: AtomicU64,
+    /// the file could not be opened
     error: Mutex<Option<String>>,
-    queued: std::sync::atomic::AtomicU64,
+    /// the file stopped being written (the disk is full, the encoder went away) and was closed with what it had
+    failed: Mutex<Option<String>>,
+    queued: AtomicU64,
+    /// the writer ended
+    done: AtomicBool,
+}
+
+type Written = (Vec<Frame>, u16, i32);
+
+/// The writer's end of the queue: each block taken leaves the counts of what is waiting. A writer takes every block,
+/// until the file is finished (the channel closes), also the ones it will not write.
+struct Taker {
+    rx: std::sync::mpsc::Receiver<Written>,
+    status: Arc<FileStatus>,
+    all: Arc<AtomicU64>,
+}
+
+impl Iterator for Taker {
+    type Item = Written;
+    fn next(&mut self) -> Option<Written> {
+        let block = self.rx.recv().ok()?;
+        self.status.queued.fetch_sub(1, Ordering::Relaxed);
+        self.all.fetch_sub(1, Ordering::Relaxed);
+        Some(block)
+    }
 }
 
 /// A file being recorded. Opening it, writing to it (the disk, or the encoder's pipe) and finishing it happen in a thread
 /// of its own: the audio thread only hands each block over, and never waits. The queue between them is bounded; a block
 /// that does not fit is lost, counted (`lost`) and reported to the person.
 struct RecFile {
-    tx: Option<std::sync::mpsc::SyncSender<(Vec<Frame>, u16, i32)>>,
+    tx: Option<std::sync::mpsc::SyncSender<Written>>,
     status: Arc<FileStatus>,
     /// frames handed to the writer, and frames that did not fit
     frames: u64,
     lost: u64,
     handle: Option<std::thread::JoinHandle<()>>,
     closing: Closing,
+    /// blocks waiting for all the writers together, and how many that may be
+    all: Arc<AtomicU64>,
+    all_limit: u64,
 }
 
 impl RecFile {
-    /// Starts a writer: `work` receives the blocks, in its own thread, until the file is finished (the channel closes).
-    fn start(closing: &Closing, blocks: usize, work: impl FnOnce(std::sync::mpsc::Receiver<(Vec<Frame>, u16, i32)>, Arc<FileStatus>) + Send + 'static) -> RecFile {
+    /// Starts a writer: `work` takes the blocks, in its own thread, until the file is finished (the channel closes).
+    fn start(closing: &Closing, blocks: usize, all: (&Arc<AtomicU64>, u64), work: impl FnOnce(Taker, Arc<FileStatus>) + Send + 'static) -> RecFile {
         let (tx, rx) = std::sync::mpsc::sync_channel(blocks);
         let status = Arc::new(FileStatus::default());
-        let st = status.clone();
-        let handle = std::thread::spawn(move || work(rx, st));
-        RecFile { tx: Some(tx), status, frames: 0, lost: 0, handle: Some(handle), closing: closing.clone() }
+        let (st, taker) = (status.clone(), Taker { rx, status: status.clone(), all: all.0.clone() });
+        let handle = std::thread::spawn(move || { work(taker, st.clone()); st.done.store(true, Ordering::SeqCst); });
+        RecFile { tx: Some(tx), status, frames: 0, lost: 0, handle: Some(handle), closing: closing.clone(), all: all.0.clone(), all_limit: all.1 }
     }
 
     fn open(sh: &Arc<Shared>, b: &Block, session: &str, counter: u32) -> RecFile {
         let (sh2, b2, session, rate) = (sh.clone(), b.clone(), session.to_string(), sh.session_rate.load(Ordering::Relaxed));
-        RecFile::start(&sh.closing, WRITER_BLOCKS, move |rx, st| {
-            let mut rec = match open_recording(&b2, &session, counter, rate) {
+        RecFile::start(&sh.closing, WRITER_BLOCKS, (&sh.writers_queued, ALL_WRITERS_BLOCKS), move |rx, st| {
+            let rec = match open_recording(&b2, &session, counter, rate) {
                 Ok(rec) => rec,
                 Err(e) => {
                     *st.error.lock().unwrap() = Some(e);
@@ -542,26 +680,39 @@ impl RecFile {
                 }
             };
             *st.path.lock().unwrap() = rec.path.clone();
+            // a file that cannot be written any more (the disk is full) is closed at once, with what it has, and the
+            // recorder is told (`failed`): it stops, and says why
+            let fail = |e: String| {
+                sh2.errors.lock().unwrap().insert(b2.id, e.clone());
+                *st.failed.lock().unwrap() = Some(e);
+            };
+            let mut rec = Some(rec);
             for (data, depth, dither) in rx {
+                let Some(r) = rec.as_mut() else { continue };
                 let t = Instant::now();
-                write_frames(&mut rec, &data, depth, dither);
+                write_frames(r, &data, depth, dither);
                 sh2.slowest_write_us.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-                st.bytes.store(rec.bytes, Ordering::Relaxed);
-                st.queued.fetch_sub(1, Ordering::Relaxed);
+                st.bytes.store(r.bytes, Ordering::Relaxed);
+                if r.failed.is_some() {
+                    if let Some(e) = end_file(&sh2, b2.id, rec.take().unwrap()) { fail(e); }
+                }
             }
-            end_file(&sh2, b2.id, rec);
+            if let Some(r) = rec { if let Some(e) = end_file(&sh2, b2.id, r) { fail(e); } }
         })
     }
 
-    /// Hands a block to the writer. False when it did not fit: the writer is more than the whole queue behind.
+    /// Hands a block to the writer. False when it did not fit: this writer is more than its whole queue behind, or all
+    /// the writers together hold all they may.
     fn send(&mut self, data: &[Frame], depth: u16, dither: i32) -> bool {
         let Some(tx) = self.tx.as_ref() else { return false };
         self.status.queued.fetch_add(1, Ordering::Relaxed);
-        if tx.try_send((data.to_vec(), depth, dither)).is_ok() {
+        let fits = self.all.fetch_add(1, Ordering::Relaxed) < self.all_limit;
+        if fits && tx.try_send((data.to_vec(), depth, dither)).is_ok() {
             self.frames += data.len() as u64;
             true
         } else {
             self.status.queued.fetch_sub(1, Ordering::Relaxed);
+            self.all.fetch_sub(1, Ordering::Relaxed);
             self.lost += data.len() as u64;
             false
         }
@@ -570,6 +721,7 @@ impl RecFile {
     fn path(&self) -> String { self.status.path.lock().unwrap().clone() }
     fn bytes(&self) -> u64 { self.status.bytes.load(Ordering::Relaxed) }
     fn error(&self) -> Option<String> { self.status.error.lock().unwrap().clone() }
+    fn failed(&self) -> Option<String> { self.status.failed.lock().unwrap().clone() }
     fn queued(&self) -> u64 { self.status.queued.load(Ordering::Relaxed) }
 }
 
@@ -582,25 +734,30 @@ impl Drop for RecFile {
     }
 }
 
-/// What the person is told when sound was lost: by the engine skipping time, or by a writer that could not keep up.
-fn loss_note(skipped_us: u64, unwritten: u64) -> Option<String> {
+/// What the person is told on the recorder when sound was lost: a file that could not be written, time the engine
+/// skipped, a writer that could not keep up, sound that did not arrive from what is being captured.
+fn loss_note(error: Option<&str>, skipped_us: u64, unwritten: u64, capture_lost: u64) -> Option<String> {
     let secs = |v: f64| format!("{:.1}", v.max(0.1));
-    let mut parts = vec![];
+    let mut parts: Vec<String> = error.iter().map(|e| e.to_string()).collect();
     if skipped_us > 0 { parts.push(trf("The computer could not keep up: {secs} s of sound were skipped", &[("secs", secs(skipped_us as f64 / 1e6))])); }
     if unwritten > 0 { parts.push(trf("The disk could not keep up: {secs} s of sound were not recorded", &[("secs", secs(unwritten as f64 / SR as f64))])); }
+    if capture_lost > 0 { parts.push(trf("The sound source could not keep up: {secs} s of sound were lost", &[("secs", secs(capture_lost as f64 / SR as f64))])); }
     if parts.is_empty() { None } else { Some(parts.join(" · ")) }
 }
 
 /// Finishes a file: closes it, writes tags into files we wrote ourselves, and reports that the file is done.
-fn end_file(sh: &Shared, block: u64, rec: Recording) {
+fn end_file(sh: &Shared, block: u64, rec: Recording) -> Option<String> {
     let path = rec.path.clone();
     let seconds = rec.frames as f64 / SR as f64;
     let tags = rec.tags.clone();
     let via_ffmpeg = matches!(rec.writer, Writer::Ffmpeg { .. });
-    close_recording(rec);
-    if !via_ffmpeg && !tags.is_empty() && ffmpeg_available() { let _ = crate::media::write_tags(std::path::Path::new(&path), &tags); }
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let failed = close_recording(rec);
+    // (an encoder that wrote nothing left no file)
+    let Ok(size) = std::fs::metadata(&path).map(|m| m.len()) else { return failed };
+    if !via_ffmpeg && failed.is_none() && !tags.is_empty() && ffmpeg_available() { let _ = crate::media::write_tags(std::path::Path::new(&path), &tags); }
+    let size = if via_ffmpeg { size } else { std::fs::metadata(&path).map(|m| m.len()).unwrap_or(size) };
     sh.events.lock().unwrap().push(FileEnd { block, path, seconds, size });
+    failed
 }
 
 struct RecState {
@@ -613,6 +770,12 @@ struct RecState {
     /// time the engine skipped while this recorder had a file open (microseconds), and the engine's total last seen
     skipped_us: u64,
     seen_skipped_us: u64,
+    /// the same for captured sound that was lost before it reached the engine (frames)
+    capture_lost: u64,
+    seen_capture_lost: u64,
+    /// why a file stopped being written; the files being finished, whose writers may still say so
+    write_error: Option<String>,
+    closed: Vec<Arc<FileStatus>>,
     counter: u32,
     silent_frames: u64,
     silent_state: bool,
@@ -899,11 +1062,13 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                             match st.error.lock().unwrap().clone() { Some(e) => { errs.insert(id, e); } None => { errs.remove(&id); } }
                         }
                         st.take(&mut out, now_us);
+                        sh.capture_lost.fetch_add(st.take_lost(), Ordering::Relaxed);
                         // Advanced: also listen to the default input, mixed in or kept on the left channel
                         if is_app && b.p.num("capture_inputs", 0.0) > 0.5 {
                             let st2 = r.stream2.get_or_insert_with(|| Stream::start("default", true));
                             let mut input = vec![[0f32; 2]; out.len()];
                             st2.take(&mut input, now_us);
+                            sh.capture_lost.fetch_add(st2.take_lost(), Ordering::Relaxed);
                             out = combine_app_input(&out, &input, b.p.num("split_channels", 0.0) > 0.5);
                         } else { r.stream2 = None; }
                     }
@@ -1095,7 +1260,8 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
     let us = |t: Instant| t.elapsed().as_micros() as u64;
     let p = &b.p;
     let rs = r.rs.get_or_insert_with(|| RecState {
-        rec: None, unwritten: 0, failed: None, open_error: None, skipped_us: 0, seen_skipped_us: sh.skipped_us.load(Ordering::Relaxed), counter: 0, silent_frames: 0, silent_state: false, finished: false,
+        rec: None, unwritten: 0, failed: None, open_error: None, skipped_us: 0, seen_skipped_us: sh.skipped_us.load(Ordering::Relaxed),
+        capture_lost: 0, seen_capture_lost: sh.capture_lost.load(Ordering::Relaxed), write_error: None, closed: vec![], counter: 0, silent_frames: 0, silent_state: false, finished: false,
         last_split_req: p.num("split_req", 0.0), elapsed_total: 0.0, file_started: false,
     });
     let status_key = b.id;
@@ -1106,12 +1272,24 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
     let skipped = sh.skipped_us.load(Ordering::Relaxed);
     if rs.rec.is_some() { rs.skipped_us += skipped - rs.seen_skipped_us; }
     rs.seen_skipped_us = skipped;
+    let capture_lost = sh.capture_lost.load(Ordering::Relaxed);
+    if rs.rec.is_some() { rs.capture_lost += capture_lost - rs.seen_capture_lost; }
+    rs.seen_capture_lost = capture_lost;
+    // a file that stopped being written (the disk is full, the encoder went away): its writer closed it with what it
+    // had. The recorder stops and says why, instead of going on as if it recorded, or opening file after file
+    if let Some(e) = rs.rec.as_ref().and_then(|rec| rec.failed()) {
+        (rs.rec, rs.write_error, rs.finished) = (None, Some(e), true);
+    }
+    // (a file being finished may still fail: that is said too)
+    let mut late = None;
+    rs.closed.retain(|st| { if let Some(e) = st.failed.lock().unwrap().clone() { late = Some(e); } !st.done.load(Ordering::SeqCst) });
+    if late.is_some() && rs.write_error.is_none() { rs.write_error = late; }
 
     // split button
     let req = p.num("split_req", 0.0);
     if req != rs.last_split_req {
         rs.last_split_req = req;
-        if let Some(rec) = rs.rec.take() { { let t = Instant::now(); drop(rec); tick.close += us(t); } }
+        if let Some(rec) = rs.rec.take() { { let t = Instant::now(); rs.closed.push(rec.status.clone()); drop(rec); tick.close += us(t); } }
     }
 
     // silence handling
@@ -1125,8 +1303,8 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
         let long_silence = rs.silent_frames >= needed;
         match p.num("silence_action", 1.0) as i32 {
             1 => { rs.silent_state = long_silence; }
-            2 => { if long_silence { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); drop(rec); tick.close += us(t); } } rs.silent_state = true; } else if peak >= thr { rs.silent_state = false; } }
-            3 => { if long_silence && rs.file_started { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); drop(rec); tick.close += us(t); } } rs.finished = true; } }
+            2 => { if long_silence { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); rs.closed.push(rec.status.clone()); drop(rec); tick.close += us(t); } } rs.silent_state = true; } else if peak >= thr { rs.silent_state = false; } }
+            3 => { if long_silence && rs.file_started { if let Some(rec) = rs.rec.take() { { let t = Instant::now(); rs.closed.push(rec.status.clone()); drop(rec); tick.close += us(t); } } rs.finished = true; } }
             _ => {}
         }
     } else { rs.silent_state = false; rs.silent_frames = 0; }
@@ -1180,7 +1358,7 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
             }
         }
         if split_now || stop_now {
-            if let Some(rec) = rs.rec.take() { { let t = Instant::now(); drop(rec); tick.close += us(t); } }
+            if let Some(rec) = rs.rec.take() { { let t = Instant::now(); rs.closed.push(rec.status.clone()); drop(rec); tick.close += us(t); } }
             if stop_now { rs.finished = true; state = "finished"; }
         }
     }
@@ -1190,7 +1368,10 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
     };
     // (a file being tried again after an error says "recording" only once it is open)
     if rs.rec.is_some() && !file.is_empty() { rs.open_error = None; }
-    let state = match (&rs.open_error, state) { (Some(e), "recording") => format!("error: {e}"), _ => state.to_string() };
+    let state = match (&rs.open_error, &rs.write_error, state) {
+        (Some(e), _, "recording") | (_, Some(e), "finished") => format!("error: {e}"),
+        _ => state.to_string(),
+    };
     let mut g = sh.rec.lock().unwrap();
     let old = g.get(&status_key).cloned().unwrap_or_default();
     g.insert(status_key, RecStatus {
@@ -1201,7 +1382,7 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
     });
     drop(g);
     // sound that was lost is said on the recorder, and stays said
-    if let Some(note) = loss_note(rs.skipped_us, rs.unwritten) { sh.errors.lock().unwrap().insert(b.id, note); }
+    if let Some(note) = loss_note(rs.write_error.as_deref(), rs.skipped_us, rs.unwritten, rs.capture_lost) { sh.errors.lock().unwrap().insert(b.id, note); }
     let _ = lin_to_db(1.0);
 }
 
@@ -1213,7 +1394,7 @@ mod tests {
         let closing: Closing = Default::default();
         let got: Arc<Mutex<Vec<f32>>> = Default::default();
         let g = got.clone();
-        let mut rec = RecFile::start(&closing, 10, move |rx, _| {
+        let mut rec = RecFile::start(&closing, 10, (&Default::default(), u64::MAX), move |rx, _| {
             for (data, _, _) in rx { std::thread::sleep(Duration::from_millis(20)); g.lock().unwrap().push(data[0][0]); }
         });
         let t = Instant::now();
@@ -1237,9 +1418,12 @@ mod tests {
         assert_eq!(got.len() as u64, sent);
         assert!(got.windows(2).all(|w| w[1] > w[0]) && got[0] == 0.0, "{got:?}");
         // and the person is told how much
-        let note = loss_note(0, lost * CHUNK as u64).unwrap();
-        assert!(note.contains("0.9") && loss_note(0, 0).is_none(), "{note}");
-        assert!(loss_note(250_000, 0).unwrap().contains("0.3") || loss_note(250_000, 0).unwrap().contains("0.2"));
+        let note = loss_note(None, 0, lost * CHUNK as u64, 0).unwrap();
+        assert!(note.contains("0.9") && loss_note(None, 0, 0, 0).is_none(), "{note}");
+        assert!(loss_note(None, 250_000, 0, 0).unwrap().contains("0.3") || loss_note(None, 250_000, 0, 0).unwrap().contains("0.2"));
+        let all = loss_note(Some("could not write"), 1_000_000, 48_000, 96_000).unwrap();
+        let said = |text: &str, secs: &str| trf(text, &[("secs", secs.to_string())]);
+        assert_eq!(all, format!("could not write · {} · {} · {}", said("The computer could not keep up: {secs} s of sound were skipped", "1.0"), said("The disk could not keep up: {secs} s of sound were not recorded", "1.0"), said("The sound source could not keep up: {secs} s of sound were lost", "2.0")));
     }
 
     #[test]
@@ -1248,7 +1432,7 @@ mod tests {
         let closing: Closing = Default::default();
         let got: Arc<Mutex<Vec<f32>>> = Default::default();
         let g = got.clone();
-        let mut rec = RecFile::start(&closing, WRITER_BLOCKS, move |rx, _| {
+        let mut rec = RecFile::start(&closing, WRITER_BLOCKS, (&Default::default(), u64::MAX), move |rx, _| {
             for (n, (data, _, _)) in rx.into_iter().enumerate() {
                 if n == 20 { std::thread::sleep(Duration::from_millis(300)); }
                 g.lock().unwrap().push(data[0][0]);
@@ -1297,6 +1481,187 @@ mod tests {
             states.push(sh.rec.lock().unwrap().get(&b.id).map(|s| s.state.clone()).unwrap_or_default());
         }
         assert!(states[20..].iter().all(|s| s.starts_with("error: ")), "{states:?}");
+        drop(r);
+        for h in std::mem::take(&mut *sh.closing.lock().unwrap()) { h.join().unwrap(); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tone into `n` recorders that write `format` into `dir`, with the name every recorder has by default.
+    fn tone_into_recorders(n: usize, format: &str, dir: &std::path::Path) -> crate::model::Session {
+        let mut s = crate::model::Session::new("Faixas");
+        let tone = s.add_block("test_tone", 2.0, 2.0);
+        for i in 0..n {
+            let r = s.add_block("recorder", 8.0, 2.0 + i as f32);
+            s.connect(tone, r);
+            for b in s.blocks.iter_mut() { if b.id == r { b.p.set_text("folder", &dir.to_string_lossy()); b.p.set_text("format", format); } }
+        }
+        s
+    }
+
+    #[test]
+    fn recorders_that_open_together_get_a_file_each() {
+        // every recorder opens its file in its writer's thread, at the same moment, with the same default name
+        for format in ["WAV", "MP3", "FLAC"] {
+            if format != "WAV" && !ffmpeg_available() { continue; }
+            for n in [2usize, 4, 8] {
+                for round in 0..if format == "WAV" { 6 } else { 2 } {
+                    let dir = test_home().join(format!("faixas-{format}-{n}-{round}"));
+                    let _ = std::fs::remove_dir_all(&dir);
+                    let s = tone_into_recorders(n, format, &dir);
+                    let eng = Engine::start(s.blocks.clone(), &s.name);
+                    std::thread::sleep(Duration::from_millis(if format == "WAV" { 250 } else { 500 }));
+                    let sh = eng.shared.clone();
+                    drop(eng);
+                    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+                    assert_eq!(files.len(), n, "{format}, {n} recorders, round {round}: {files:?}");
+                    for f in &files {
+                        let size = std::fs::metadata(f).unwrap().len();
+                        assert!(size > 1000, "{f:?} has {size} bytes");
+                        if format == "WAV" { assert!(hound::WavReader::open(f).unwrap().duration() > 4_800, "{f:?}"); }
+                    }
+                    let mut ended: Vec<String> = sh.events.lock().unwrap().iter().map(|e| e.path.clone()).collect();
+                    ended.sort();
+                    ended.dedup();
+                    assert_eq!(ended.len(), n, "each recorder finished a file of its own: {ended:?}");
+                    assert!(sh.errors.lock().unwrap().is_empty(), "{:?}", sh.errors.lock().unwrap());
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_is_taken_by_creating_the_file_and_a_file_that_is_there_is_never_written_over() {
+        let dir = test_home().join("nomes");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // sixteen threads ask for the same name at once: sixteen files
+        let got: Vec<std::path::PathBuf> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..16).map(|_| sc.spawn(|| reserve_path(&dir, "Gravação", "wav").unwrap().0)).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut names: Vec<_> = got.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 16, "{names:?}");
+        assert!(names.contains(&"Gravação.wav".to_string()) && names.contains(&"Gravação 16.wav".to_string()), "{names:?}");
+        // a file that is there is never written over, whatever is in it
+        std::fs::write(dir.join("Antiga.wav"), b"a recording from before").unwrap();
+        assert_eq!(reserve_path(&dir, "Antiga", "wav").unwrap().0, dir.join("Antiga 2.wav"));
+        assert_eq!(std::fs::read(dir.join("Antiga.wav")).unwrap(), b"a recording from before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_disk_stops_the_recorder_says_so_and_leaves_a_file_that_can_be_read() {
+        for format in ["WAV", "AIFF"] {
+            let dir = test_home().join(format!("disco-cheio-{format}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            // the file cannot grow past 300 kB: about a second and a half of sound
+            FULL_AT.lock().unwrap().push((dir.to_string_lossy().to_string(), 300_000));
+            let s = tone_into_recorders(1, format, &dir);
+            let rec_id = s.blocks.iter().find(|b| b.kind == "recorder").unwrap().id;
+            let eng = Engine::start(s.blocks.clone(), &s.name);
+            std::thread::sleep(Duration::from_millis(2600));
+            let sh = eng.shared.clone();
+            // while the engine still runs: the recorder stopped, with the reason as its state and as its notice
+            let status = sh.rec.lock().unwrap().get(&rec_id).cloned().unwrap();
+            let why = trf("could not write the file: {err}", &[("err", String::new())]);
+            assert!(status.state.starts_with(&format!("error: {why}")), "{format}: {}", status.state);
+            let note = sh.errors.lock().unwrap().get(&rec_id).cloned().expect("the recorder says why it stopped");
+            assert!(note.contains(&why), "{note}");
+            let bytes = status.bytes;
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(sh.rec.lock().unwrap().get(&rec_id).unwrap().bytes, bytes, "the count of bytes written stopped");
+            drop(eng);
+            // one file, not one after another; it is no longer than the disk let it be, and what it says it holds is there
+            let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert!(std::fs::metadata(&files[0]).unwrap().len() <= 300_000);
+            let frames = if format == "WAV" {
+                let mut r = hound::WavReader::open(&files[0]).expect("the file is a WAV that opens");
+                let n = r.duration() as u64;
+                assert_eq!(r.samples::<i16>().filter(|x| x.is_ok()).count() as u64, n * 2, "every sample the header promises is in the file");
+                n
+            } else {
+                let raw = std::fs::read(&files[0]).unwrap();
+                assert_eq!(&raw[..4], b"FORM");
+                let n = u32::from_be_bytes([raw[22], raw[23], raw[24], raw[25]]) as u64;
+                assert!(54 + n * 4 <= raw.len() as u64, "the header promises {n} frames and the file has {} bytes", raw.len());
+                n
+            };
+            assert!((48_000..=75_000).contains(&frames), "{format}: {frames} frames can be read");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_recording_cut_short_is_a_file_that_can_be_read() {
+        // what is on the disk while the recording goes on is what a killed program or a power cut leaves
+        for format in ["WAV", "AIFF"] {
+            let dir = test_home().join(format!("cortada-{format}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let s = tone_into_recorders(1, format, &dir);
+            let eng = Engine::start(s.blocks.clone(), &s.name);
+            std::thread::sleep(Duration::from_millis(2300));
+            let file = std::fs::read_dir(&dir).unwrap().flatten().next().unwrap().path();
+            let copy = test_home().join(format!("cortada-copia.{format}"));
+            std::fs::copy(&file, &copy).unwrap();
+            drop(eng);
+            let frames = if format == "WAV" { hound::WavReader::open(&copy).expect("the header was written").duration() as u64 } else {
+                let raw = std::fs::read(&copy).unwrap();
+                let n = u32::from_be_bytes([raw[22], raw[23], raw[24], raw[25]]) as u64;
+                assert!(54 + n * 4 <= raw.len() as u64);
+                n
+            };
+            assert!((48_000..=115_000).contains(&frames), "{format}: the file cut at 2.3 s says it has {frames} frames");
+            let _ = std::fs::remove_file(&copy);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn all_the_writers_together_hold_no_more_than_their_limit() {
+        // four recorders whose disk stopped answering: each queue would take 50 blocks, all together may take 60
+        let closing: Closing = Default::default();
+        let all: Arc<AtomicU64> = Default::default();
+        let go = Arc::new(AtomicBool::new(false));
+        let mut recs: Vec<RecFile> = (0..4).map(|_| {
+            let go = go.clone();
+            RecFile::start(&closing, 50, (&all, 60), move |rx, _| { while !go.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(2)); } for _ in rx {} })
+        }).collect();
+        for _ in 0..100 { for r in recs.iter_mut() { r.send(&[[0.0; 2]; CHUNK], 16, 0); } }
+        let (sent, lost): (u64, u64) = recs.iter().fold((0, 0), |a, r| (a.0 + r.frames / CHUNK as u64, a.1 + r.lost / CHUNK as u64));
+        assert_eq!((sent, lost), (60, 340));
+        assert_eq!(all.load(Ordering::Relaxed), 60);
+        // the disk answers again: the queues empty, and there is room again
+        go.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(all.load(Ordering::Relaxed), 0);
+        assert!(recs[0].send(&[[0.0; 2]; CHUNK], 16, 0));
+        drop(recs);
+        for h in std::mem::take(&mut *closing.lock().unwrap()) { h.join().unwrap(); }
+        assert_eq!(all.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sound_lost_before_the_engine_is_said_on_the_recorder_that_was_recording() {
+        let dir = test_home().join("captura-perdida");
+        let _ = std::fs::remove_dir_all(&dir);
+        let sh = Arc::new(Shared::default());
+        let mut s = crate::model::Session::new("S");
+        let id = s.add_block("recorder", 1.0, 1.0);
+        let mut b = s.blocks.iter().find(|b| b.id == id).unwrap().clone();
+        b.p.set_text("folder", &dir.to_string_lossy()); b.p.set_text("file_name", "perda"); b.p.set_text("format", "WAV");
+        let mut r = Rt { dsp: Dsp::default(), rs: None, stream: None, stream2: None, device: String::new(), sink: None, started: None, tf_tx: None };
+        let (mut tick, block) = (SlowTick::default(), vec![[0.1f32; 2]; CHUNK]);
+        sh.capture_lost.store(480_000, Ordering::Relaxed);      // lost before this recorder had a file: not its loss
+        record(&sh, &b, &mut r, &block, "S", &mut tick);
+        assert!(sh.errors.lock().unwrap().get(&b.id).is_none());
+        sh.capture_lost.store(480_000 + 72_000, Ordering::Relaxed);
+        record(&sh, &b, &mut r, &block, "S", &mut tick);
+        let note = sh.errors.lock().unwrap().get(&b.id).cloned().expect("the recorder says what did not arrive");
+        assert!(note.contains(&trf("The sound source could not keep up: {secs} s of sound were lost", &[("secs", "1.5".to_string())])), "{note}");
         drop(r);
         for h in std::mem::take(&mut *sh.closing.lock().unwrap()) { h.join().unwrap(); }
         let _ = std::fs::remove_dir_all(&dir);

@@ -37,6 +37,7 @@ pub fn selftest(dir: &str) {
     }
     println!("writer: {} frames not written, the slowest write took {:.1} ms, at most {} blocks waited", load(&sh.unwritten), load(&sh.slowest_write_us) as f64 / 1000.0, load(&sh.most_queued));
     for (k, e) in sh.errors.lock().unwrap().iter() { println!("block {k} says: {e}"); }
+    println!("searches for the programs' streams: {}", crate::audio::SCANS.load(std::sync::atomic::Ordering::Relaxed));
     if app.is_some() || device.is_some() {
         let c = crate::jitter::capture_stats();
         let ms = |frames: u64, ticks: u64| if ticks == 0 { 0.0 } else { frames as f64 / ticks as f64 / 48.0 };

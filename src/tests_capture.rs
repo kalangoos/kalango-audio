@@ -9,18 +9,18 @@ fn fed_stream() -> (Stream, Queue) {
     let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
     let reader = fed_reader(&q);
     let readers: Readers = Arc::new(Mutex::new(vec![("1".into(), reader, Jitter::default())]));
-    let stream = Stream { queue: Arc::new(Mutex::new(VecDeque::new())), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None, readers: Some(readers), jitter: Mutex::new(Jitter::default()) };
+    let stream = Stream { queue: Arc::new(Mutex::new(VecDeque::new())), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None, readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost: Default::default() };
     (stream, q)
 }
 
 fn fed_reader(q: &Queue) -> Reader {
-    Reader { queue: q.clone(), pid: Arc::new(std::sync::atomic::AtomicI32::new(0)), alive: Arc::new(AtomicBool::new(true)), quit: Arc::new(AtomicBool::new(false)), handle: None }
+    Reader { queue: q.clone(), pid: Arc::new(std::sync::atomic::AtomicI32::new(0)), alive: Arc::new(AtomicBool::new(true)), quit: Arc::new(AtomicBool::new(false)), handle: None, born: std::time::Instant::now(), noted: false }
 }
 
 /// A device being captured, fed by hand: no ALSA, no thread.
 fn fed_device() -> (Stream, Queue) {
     let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
-    (Stream { queue: q.clone(), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None, readers: None, jitter: Mutex::new(Jitter::default()) }, q)
+    (Stream { queue: q.clone(), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None, readers: None, jitter: Mutex::new(Jitter::default()), lost: Default::default() }, q)
 }
 
 /// The tone: this much phase per frame (440 Hz).
@@ -303,4 +303,88 @@ fn the_engines_clock_waits_makes_up_and_skips() {
     let mut p = Pacer::new(0);
     assert_eq!(p.after_pass(1_510_000), Pace::Skip(150));
     assert_eq!(p.after_pass(1_510_100), Pace::Wait(9_900));
+}
+
+#[test]
+fn only_a_programs_stream_coming_or_going_is_a_reason_to_search() {
+    use serde_json::json;
+    let mut known = std::collections::HashMap::new();
+    let stream = |id: u64, serial: u64, class: &str, name: &str| json!({ "id": id, "type": "PipeWire:Interface:Node",
+        "info": { "state": "running", "props": { "media.class": class, "node.name": name, "object.serial": serial } } });
+    // the first update is the whole graph: one program playing
+    assert!(graph_event(&mut known, &json!([stream(40, 100, "Stream/Output/Audio", "pw-play"), { "id": 30, "type": "PipeWire:Interface:Client", "info": { "props": { "application.name": "pw-play" } } }])));
+    // what the search itself causes: a pw-dump client that comes and goes, our reader (an input stream) and its links,
+    // our own playback, and the playing stream saying again what it is (its state, its parameters)
+    let own = [
+        json!([{ "id": 55, "type": "PipeWire:Interface:Client", "info": { "props": { "application.name": "pw-dump" } } }]),
+        json!([{ "id": 55, "info": null }]),
+        json!([stream(60, 130, "Stream/Input/Audio", "pw-record")]),
+        json!([{ "id": 61, "type": "PipeWire:Interface:Link", "info": { "output-node-id": 40, "input-node-id": 60, "props": {} } }]),
+        json!([{ "id": 60, "info": null }, { "id": 61, "info": null }]),
+        json!([stream(62, 140, "Stream/Output/Audio", "kalango-audio")]),
+        json!([stream(40, 100, "Stream/Output/Audio", "pw-play")]),
+        json!({ "not": "an array" }),
+    ];
+    for (i, update) in own.iter().cycle().take(800).enumerate() { assert!(!graph_event(&mut known, update), "update {i} asked for a search: {update}"); }
+    // a second program starts; the first one's stream is replaced by another on the same id; one goes away
+    assert!(graph_event(&mut known, &json!([stream(70, 150, "Stream/Output/Audio", "firefox")])));
+    assert!(graph_event(&mut known, &json!([stream(40, 160, "Stream/Output/Audio", "pw-play")])));
+    assert!(graph_event(&mut known, &json!([{ "id": 70, "info": null }])));
+    assert!(!graph_event(&mut known, &json!([{ "id": 70, "info": null }])));
+}
+
+#[test]
+fn a_graph_that_keeps_changing_costs_two_searches_a_second_and_a_quiet_one_costs_one() {
+    // the loop of start_app, with the test's clock: every 10 ms it asks scan_due
+    let count = |events_every_ms: Option<u64>| {
+        let (mut last, mut pending, mut quick, mut scans) = (0u64, false, 0u32, 0u32);
+        for now in (0..20_000u64).step_by(10) {
+            if events_every_ms.is_some_and(|e| now % e == 0) { pending = true; }
+            if scan_due((now - last) as u128, pending, quick) {
+                quick = if pending { quick + 1 } else { 0 };
+                (last, pending, scans) = (now, false, scans + 1);
+            }
+        }
+        scans
+    };
+    // nothing changing: the look once a second and no more (20 s)
+    assert!((19..=20).contains(&count(None)), "{}", count(None));
+    // something changing all the time (every 10 ms): two a second, not ten
+    assert!((38..=42).contains(&count(Some(10))), "{}", count(Some(10)));
+    // one change now and then is answered within about 100 ms
+    assert!(scan_due(110, true, 0) && !scan_due(90, true, 0) && !scan_due(400, true, 2) && scan_due(510, true, 2));
+}
+
+#[test]
+fn a_stream_that_cannot_be_read_is_tried_less_and_less_often() {
+    let waits: Vec<u64> = (1..=8).map(|n| retry_after(n).as_millis() as u64).collect();
+    assert_eq!(waits, [400, 800, 1600, 3200, 6400, 10_000, 10_000, 10_000]);
+    assert_eq!(retry_after(4_000_000_000).as_millis(), 10_000);
+}
+
+#[test]
+fn a_hole_in_the_sound_is_counted_as_lost_and_a_program_that_stops_is_not() {
+    let tone = |n: usize| (0..n).map(|i| [(i as f32 * 0.05).sin(), 0.0]);
+    let run = |silence_ms: u64| {
+        let (stream, q) = fed_device();
+        let (mut now, mut block) = (0u64, vec![[0f32; 2]; CHUNK]);
+        // sound for 2 s, nothing for `silence_ms`, sound again for 2 s
+        for (from, to, fed) in [(0, 2000, true), (2000, 2000 + silence_ms, false), (2000 + silence_ms, 4000 + silence_ms, true)] {
+            for _ in (from..to).step_by(10) {
+                if fed { jitter::push(&mut q.lock().unwrap(), tone(CHUNK)); }
+                stream.take(&mut block, now);
+                now += 10_000;
+            }
+        }
+        stream.take_lost()
+    };
+    // 200 ms without sound in the middle of it: about that much is said to be lost (the buffer hides part of it)
+    let lost = run(200);
+    assert!((4_800..=16_000).contains(&lost), "{lost} frames");
+    // 3 s without sound: the program stopped, nothing was lost
+    assert_eq!(run(3000), 0);
+    // a queue that overflows says how much it threw away
+    let mut q = VecDeque::new();
+    assert_eq!(jitter::push(&mut q, tone(jitter::QUEUE_FRAMES + 700)), 700);
+    assert_eq!(jitter::push(&mut q, tone(10)), 10);
 }

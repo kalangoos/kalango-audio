@@ -18,6 +18,8 @@
  "Waiting for “{app}” to play some sound": "Ожидание звука от «{app}»",
  "The computer could not keep up: {secs} s of sound were skipped": "Компьютер не успевал: пропущено {secs} с звука",
  "The disk could not keep up: {secs} s of sound were not recorded": "Диск не успевал: не записано {secs} с звука",
+ "The sound source could not keep up: {secs} s of sound were lost": "Источник звука не успевал: потеряно {secs} с звука",
+ "could not write the file: {err}": "не удалось записать файл: {err}",
  "could not create the folder: {err}": "не удалось создать папку: {err}",
  "could not move “{path}” to the trash": "не удалось переместить «{path}» в корзину",
  "could not transcribe: {err}": "не удалось расшифровать: {err}",

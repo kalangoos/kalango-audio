@@ -18,6 +18,8 @@
  "Waiting for “{app}” to play some sound": "正在等待“{app}”播放声音",
  "The computer could not keep up: {secs} s of sound were skipped": "计算机跟不上：跳过了 {secs} 秒的声音",
  "The disk could not keep up: {secs} s of sound were not recorded": "磁盘跟不上：有 {secs} 秒的声音没有录下",
+ "The sound source could not keep up: {secs} s of sound were lost": "声音来源跟不上：丢失了 {secs} 秒的声音",
+ "could not write the file: {err}": "无法写入文件：{err}",
  "could not create the folder: {err}": "无法创建文件夹：{err}",
  "could not move “{path}” to the trash": "无法将“{path}”移到回收站",
  "could not transcribe: {err}": "无法转录：{err}",
