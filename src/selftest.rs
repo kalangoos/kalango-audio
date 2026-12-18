@@ -26,8 +26,7 @@ pub fn selftest(dir: &str) {
     if app.is_some() {
         let c = crate::audio::capture_stats();
         let ms = |frames: u64, ticks: u64| if ticks == 0 { 0.0 } else { frames as f64 / ticks as f64 / 48.0 };
-        println!("capture mixer: {} ticks, {} short, {} frames of silence put in, {:.1} ms waiting on average", c.mix_ticks, c.mix_short, c.mix_missing, ms(c.mix_depth, c.mix_ticks));
-        println!("capture engine: {} ticks, {} short, {} frames of silence put in, {:.1} ms waiting on average", c.take_ticks, c.take_short, c.take_missing, ms(c.take_depth, c.take_ticks));
+        println!("capture: {} blocks, ran dry {} times ({} frames of silence put in), {} frames thrown away, {:.1} ms waiting on average", c.blocks, c.dry, c.padded, c.trimmed, ms(c.depth, c.blocks));
     }
 }
 
