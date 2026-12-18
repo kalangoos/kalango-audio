@@ -608,6 +608,11 @@ struct RecState {
     /// frames this recorder lost to a writer that could not keep up, and when opening a file last failed
     unwritten: u64,
     failed: Option<Instant>,
+    /// why the last file could not be opened, until one opens
+    open_error: Option<String>,
+    /// time the engine skipped while this recorder had a file open (microseconds), and the engine's total last seen
+    skipped_us: u64,
+    seen_skipped_us: u64,
     counter: u32,
     silent_frames: u64,
     silent_state: bool,
@@ -1090,13 +1095,17 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
     let us = |t: Instant| t.elapsed().as_micros() as u64;
     let p = &b.p;
     let rs = r.rs.get_or_insert_with(|| RecState {
-        rec: None, unwritten: 0, failed: None, counter: 0, silent_frames: 0, silent_state: false, finished: false,
+        rec: None, unwritten: 0, failed: None, open_error: None, skipped_us: 0, seen_skipped_us: sh.skipped_us.load(Ordering::Relaxed), counter: 0, silent_frames: 0, silent_state: false, finished: false,
         last_split_req: p.num("split_req", 0.0), elapsed_total: 0.0, file_started: false,
     });
     let status_key = b.id;
     let paused = p.num("pause", 0.0) > 0.5;
     let depth = p.num("depth", 16.0) as u16;
     let mut state = "recording";
+    // time the engine skipped since the last pass is missing from the file that was open then (and from no other)
+    let skipped = sh.skipped_us.load(Ordering::Relaxed);
+    if rs.rec.is_some() { rs.skipped_us += skipped - rs.seen_skipped_us; }
+    rs.seen_skipped_us = skipped;
 
     // split button
     let req = p.num("split_req", 0.0);
@@ -1131,13 +1140,15 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
     } else {
         // a file that could not be opened (its writer says so): the error stays, and opening is tried again in 2 s
         if let Some(e) = rs.rec.as_ref().and_then(|rec| rec.error()) {
-            (rs.rec, rs.failed) = (None, Some(Instant::now()));
+            (rs.rec, rs.failed, rs.open_error) = (None, Some(Instant::now()), Some(e));
             rs.counter -= 1;
+        }
+        if rs.rec.is_none() && rs.failed.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            let e = rs.open_error.clone().unwrap_or_default();
             sh.rec.lock().unwrap().insert(status_key, RecStatus { state: format!("error: {e}"), ..Default::default() });
             return;
         }
         if rs.rec.is_none() {
-            if rs.failed.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return; }
             rs.counter += 1;
             let t = Instant::now();
             (rs.rec, rs.failed, rs.file_started) = (Some(RecFile::open(sh, b, session, rs.counter)), None, true);
@@ -1177,17 +1188,20 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
         Some(r) => (r.path(), r.frames as f64 / SR as f64, r.bytes()),
         None => (String::new(), 0.0, 0),
     };
+    // (a file being tried again after an error says "recording" only once it is open)
+    if rs.rec.is_some() && !file.is_empty() { rs.open_error = None; }
+    let state = match (&rs.open_error, state) { (Some(e), "recording") => format!("error: {e}"), _ => state.to_string() };
     let mut g = sh.rec.lock().unwrap();
     let old = g.get(&status_key).cloned().unwrap_or_default();
     g.insert(status_key, RecStatus {
         file: if file.is_empty() { old.file } else { file },
         seconds: if rs.rec.is_some() { secs } else { old.seconds },
         bytes: if rs.rec.is_some() { bytes } else { old.bytes },
-        state: state.to_string(),
+        state,
     });
     drop(g);
     // sound that was lost is said on the recorder, and stays said
-    if let Some(note) = loss_note(sh.skipped_us.load(Ordering::Relaxed), rs.unwritten) { sh.errors.lock().unwrap().insert(b.id, note); }
+    if let Some(note) = loss_note(rs.skipped_us, rs.unwritten) { sh.errors.lock().unwrap().insert(b.id, note); }
     let _ = lin_to_db(1.0);
 }
 
@@ -1248,6 +1262,44 @@ mod tests {
         drop(rec);
         for h in std::mem::take(&mut *closing.lock().unwrap()) { h.join().unwrap(); }
         assert_eq!(*got.lock().unwrap(), (0..100).map(|i| i as f32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn skipped_time_is_said_on_the_recorder_that_was_recording_and_a_file_that_does_not_open_keeps_its_error() {
+        let dir = test_home().join("skipped");
+        let _ = std::fs::remove_dir_all(&dir);
+        let sh = Arc::new(Shared::default());
+        let mut s = crate::model::Session::new("S");
+        let id = s.add_block("recorder", 1.0, 1.0);
+        let mut b = s.blocks.iter().find(|b| b.id == id).unwrap().clone();
+        let rt = || Rt { dsp: Dsp::default(), rs: None, stream: None, stream2: None, device: String::new(), sink: None, started: None, tf_tx: None };
+        b.p.set_text("folder", &dir.to_string_lossy()); b.p.set_text("file_name", "pulo"); b.p.set_text("format", "WAV");
+        let (mut r, mut tick, block) = (rt(), SlowTick::default(), vec![[0.1f32; 2]; CHUNK]);
+        // time skipped before this recorder had a file is not its loss
+        sh.skipped_us.store(700_000, Ordering::Relaxed);
+        record(&sh, &b, &mut r, &block, "S", &mut tick);
+        assert!(sh.errors.lock().unwrap().get(&b.id).is_none());
+        // time skipped while it records is
+        sh.skipped_us.store(1_950_000, Ordering::Relaxed);
+        record(&sh, &b, &mut r, &block, "S", &mut tick);
+        let note = sh.errors.lock().unwrap().get(&b.id).cloned().expect("the recorder says what was skipped");
+        assert!(note.contains("1.2") || note.contains("1.3"), "{note}");
+        drop(r);
+        for h in std::mem::take(&mut *sh.closing.lock().unwrap()) { h.join().unwrap(); }
+        // a folder that cannot be made: the state is the error, pass after pass, and never "recording" in between
+        std::fs::write(dir.join("arquivo"), b"x").unwrap();
+        b.p.set_text("folder", &dir.join("arquivo").join("dentro").to_string_lossy());
+        let mut r = rt();
+        let mut states = vec![];
+        for _ in 0..60 {
+            record(&sh, &b, &mut r, &block, "S", &mut tick);
+            std::thread::sleep(Duration::from_millis(5));
+            states.push(sh.rec.lock().unwrap().get(&b.id).map(|s| s.state.clone()).unwrap_or_default());
+        }
+        assert!(states[20..].iter().all(|s| s.starts_with("error: ")), "{states:?}");
+        drop(r);
+        for h in std::mem::take(&mut *sh.closing.lock().unwrap()) { h.join().unwrap(); }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

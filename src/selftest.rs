@@ -15,7 +15,8 @@ pub fn selftest(dir: &str) {
     s.connect(a, v); s.connect(v, e); s.connect(e, r);
     for b in s.blocks.iter_mut() {
         if b.id == v { b.p.set("gain", 1.0); b.p.set("boost", 1.0); }
-        if b.id == a { b.p.set("level", 0.9); if let Some(n) = &app { b.p.set_text("app", n); } if let Some(d) = &device { b.p.set_text("device", d); } }
+        if b.id == a { b.p.set("level", 0.9); if let Some(n) = &app { b.p.set_text("app", n); }
+            if let Some(d) = &device { b.p.set_text("device", d); } }
         if b.id == r { b.p.set_text("folder", dir); b.p.set_text("file_name", "selftest %name %counter"); b.p.set_text("format", "WAV"); }
     }
     let eng = Engine::start(s.blocks.clone(), &s.name);

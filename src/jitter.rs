@@ -187,6 +187,7 @@ impl Jitter {
     pub fn target(&self) -> usize { (self.burst + PREBUFFER).min(MAX_PREBUFFER) }
 
     /// The rate in use, in parts per million (0 while the samples go untouched).
+    #[cfg(test)]
     pub fn ppm(&self) -> f64 { self.rate * 1e6 }
 
     /// Adds the next block of the queue to `out`, or nothing while the buffer fills; `now_us` is the engine's clock.
