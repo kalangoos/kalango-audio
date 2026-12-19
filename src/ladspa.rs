@@ -262,7 +262,13 @@ static const D d = { 4242, "test_gain", 0, "Test Gain", "me", "none", 3, pd, pn,
 const D *ladspa_descriptor(unsigned long i) { return i == 0 ? &d : 0; }
 "#;
 
+    /// (built once: two tests compiling to the same file at the same time left one of them loading half a library)
     fn build_plugin() -> Option<PathBuf> {
+        static BUILT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        BUILT.get_or_init(build_plugin_once).clone()
+    }
+
+    fn build_plugin_once() -> Option<PathBuf> {
         if !crate::media::have("gcc") { return None; }
         let dir = std::env::temp_dir().join(format!("kalango-audio-ladspa-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok()?;
