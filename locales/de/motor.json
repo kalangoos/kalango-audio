@@ -22,6 +22,8 @@
  "could not write the file: {err}": "Datei konnte nicht geschrieben werden: {err}",
  "The microphone was disconnected": "Das Mikrofon wurde getrennt",
  "The sound device was disconnected": "Das Audiogerät wurde getrennt",
+ "The sound device does not answer": "Das Audiogerät antwortet nicht",
+ "Could not list the programs that play sound (pw-dump failed)": "Die Programme, die Ton abspielen, konnten nicht aufgelistet werden (pw-dump ist fehlgeschlagen)",
  "could not create the folder: {err}": "Ordner konnte nicht erstellt werden: {err}",
  "could not move “{path}” to the trash": "„{path}“ konnte nicht in den Papierkorb verschoben werden",
  "could not transcribe: {err}": "Transkription nicht möglich: {err}",

@@ -22,6 +22,8 @@
  "could not write the file: {err}": "ファイルに書き込めませんでした：{err}",
  "The microphone was disconnected": "マイクが切断されました",
  "The sound device was disconnected": "オーディオデバイスが切断されました",
+ "The sound device does not answer": "オーディオデバイスが応答しません",
+ "Could not list the programs that play sound (pw-dump failed)": "音を再生しているプログラムを一覧できませんでした（pw-dump が失敗しました）",
  "could not create the folder: {err}": "フォルダーを作成できませんでした：{err}",
  "could not move “{path}” to the trash": "「{path}」をゴミ箱に移動できませんでした",
  "could not transcribe: {err}": "文字起こしできませんでした：{err}",

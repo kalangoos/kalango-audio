@@ -41,6 +41,8 @@ struct Plan {
     pause: Option<(u64, u64)>,
     /// a device (one Jitter in front of the ALSA queue) instead of a program stream
     device: bool,
+    /// the program holds its sound from a moment for a while, and gives it all at once then (microseconds)
+    held: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -72,7 +74,7 @@ fn simulate(plan: Plan) -> Seen {
     let mut seen = Seen { least: usize::MAX, untouched: true, ..Default::default() };
     // the program: a burst every `period` of the engine's clock
     let period = plan.burst as f64 * 1e6 / (48_000.0 * (1.0 + plan.ppm * 1e-6));
-    let (mut bursts, mut seed) = (0u64, 12345u64);
+    let (mut bursts, mut seed, mut owed) = (0u64, 12345u64, 0u64);
     let mut due = 0u64;
     let (mut pacer, mut now) = (Pacer::new(0), 0u64);
     let mut stalls = plan.stalls.clone();
@@ -83,10 +85,12 @@ fn simulate(plan: Plan) -> Seen {
         let mut deliver = |now: u64, seen: &mut Seen| {
             while due <= now {
                 let at = (bursts as f64 * period) as u64;
-                if !plan.pause.is_some_and(|(from, len)| at >= from && at < from + len) {
-                    let first = seen.produced;
-                    jitter::push(&mut q.lock().unwrap(), (0..plan.burst as u64).map(|i| { let ph = STEP * (first + i) as f64; [ph.sin() as f32, ph.cos() as f32] }));
-                    seen.produced += plan.burst as u64;
+                if plan.held.is_some_and(|(from, len)| at >= from && at < from + len) {
+                    owed += plan.burst as u64;
+                } else if !plan.pause.is_some_and(|(from, len)| at >= from && at < from + len) {
+                    let (first, frames) = (seen.produced, plan.burst as u64 + std::mem::take(&mut owed));
+                    jitter::push(&mut q.lock().unwrap(), (0..frames).map(|i| { let ph = STEP * (first + i) as f64; [ph.sin() as f32, ph.cos() as f32] }));
+                    seen.produced += frames;
                 }
                 bursts += 1;
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -233,6 +237,29 @@ fn a_program_that_stops_gives_silence_for_as_long_as_it_stops_and_loses_nothing(
     assert!(seen.gaps == 1 && seen.jumps <= 1 && seen.worst.abs() <= 0.5, "{seen:?}");
     assert!((seen.silent as i64 - 96_000).unsigned_abs() as usize <= MAX_PREBUFFER + 2 * 1024, "a stop of 2 s became {} frames of silence", seen.silent);
     whole(&seen, "a stop of 2 s");
+}
+
+#[test]
+fn the_delay_a_held_burst_leaves_comes_down_slowly_with_nothing_cut() {
+    // a program holds 0.3 s, 0.8 s and 2.5 s of sound and gives it all at once: the sound starts again that much late
+    for (held_ms, secs, at_most) in [(300u64, 400u64, 3_600usize), (800, 800, 3_600), (2_500, 1_900, 3_600)] {
+        let what = format!("{held_ms} ms held");
+        let short = simulate(Plan { burst: 480, held: Some((5_000_000, held_ms * 1000)), secs: 12, ..Default::default() });
+        assert!(short.waiting as u64 > held_ms * 48 * 8 / 10, "{what}: {} frames waiting right after: the burst did not leave a delay?", short.waiting);
+        let seen = simulate(Plan { burst: 480, held: Some((5_000_000, held_ms * 1000)), secs, ..Default::default() });
+        // nothing thrown away, no jump in the sound, one silence (while it was held), and the pitch within 0.15 %
+        whole(&seen, &what);
+        assert_eq!((seen.jumps, seen.gaps), (0, 1), "{what}: {seen:?}");
+        assert!(seen.ppm.abs() <= jitter::CATCH_RATE * 1e6 + 1.0, "{what}: {seen:?}");
+        // and the delay is back to what a stream of 10 ms blocks needs (under 75 ms)
+        assert!(seen.waiting <= at_most, "{what}: {} frames still waiting after {secs} s", seen.waiting);
+    }
+    // a steady stream is never touched by this: no rate change in ten minutes, whatever its blocks
+    for burst in [256, 480, 1024, 2048] {
+        let seen = simulate(Plan { burst, secs: 600, ..Default::default() });
+        clean(&seen, "steady");
+        assert!(seen.untouched, "bursts of {burst}: {seen:?}");
+    }
 }
 
 #[test]
@@ -500,6 +527,15 @@ fn a_device_unplugged_says_so_loses_nothing_waits_and_comes_back() {
     state.broken.store(false, Ordering::SeqCst);
     ms(2300);
     assert!(stream.gone_text().is_none() && stream.queue.lock().unwrap().len() > 4_800);
+
+    // a device that opens and never gave a block was not "disconnected": it does not answer
+    let mute = Arc::new(FakeState::default());
+    mute.broken.store(true, Ordering::SeqCst);
+    let never = Stream::start_on(Box::new(Fake(mute.clone())), true);
+    ms(100);
+    assert_eq!(never.gone_text().as_deref(), Some(tr("The sound device does not answer")));
+    assert_eq!(never.take_lost(), 0);
+    drop(never);
 
     // a device that is not there from the start says why it does not open, and is tried again too
     let absent = Arc::new(FakeState::default());

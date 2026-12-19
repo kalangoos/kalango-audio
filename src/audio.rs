@@ -128,8 +128,8 @@ impl Stream {
         Stream { queue, stop, error, handle: Some(handle), readers: None, jitter: Mutex::new(Jitter::default()), lost, gone }
     }
 
-    /// Why this capture gives nothing: its device cannot be opened, or was disconnected. None while it works (and for a
-    /// program's sound, which waits for the program without anything being wrong).
+    /// Why this capture gives nothing: its device cannot be opened, does not answer or was disconnected, or the programs
+    /// that play sound cannot be listed. None while it works (and for a program that is not playing: nothing is wrong).
     pub fn gone_text(&self) -> Option<String> {
         if self.gone.load(Ordering::SeqCst) { self.error.lock().unwrap().clone() } else { None }
     }
@@ -243,7 +243,8 @@ fn run_device(dev: &mut dyn Device, capture: bool, q: &Queue, stop: &AtomicBool,
         }
         dev.close();
         if stop.load(Ordering::Relaxed) { break; }
-        *error.lock().unwrap() = Some(disconnected(capture));
+        // (one that never gave or took a block was not disconnected: it does not answer)
+        *error.lock().unwrap() = Some(if worked { disconnected(capture) } else { tr("The sound device does not answer").to_string() });
         gone.store(true, Ordering::SeqCst);
         pause(wait);
         wait = (wait * 2).min(DEVICE_LONGEST_WAIT);
@@ -664,8 +665,8 @@ impl Stream {
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
         let readers: Readers = Arc::new(Mutex::new(vec![]));
-        let lost = Arc::new(AtomicU64::new(0));
-        let (s, e, rd, want, lo) = (stop.clone(), error.clone(), readers.clone(), want.to_string(), lost.clone());
+        let (lost, gone) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (s, e, rd, want, lo, g) = (stop.clone(), error.clone(), readers.clone(), want.to_string(), lost.clone(), gone.clone());
         let handle = std::thread::spawn(move || {
             let watch = Watch::start();
             let mut last_scan = std::time::Instant::now() - std::time::Duration::from_secs(5);
@@ -685,7 +686,17 @@ impl Stream {
                     SCANS.fetch_add(1, Ordering::Relaxed);
                     // (a listing that failed says nothing: the readers stay as they are, and the next search asks again.
                     // Taken for "nothing plays", it ended every reader, and their sound was lost without a word)
-                    let Some(dump) = pw_dump() else { std::thread::sleep(std::time::Duration::from_millis(20)); continue };
+                    let Some(dump) = pw_dump() else {
+                        // (with no reader at work, what is recorded is silence: that is said, on the block and on its
+                        // recorders, instead of "waiting for the program", which is not known)
+                        if !rd.lock().unwrap().iter().any(|(_, r, _)| r.alive.load(Ordering::SeqCst)) {
+                            *e.lock().unwrap() = Some(tr("Could not list the programs that play sound (pw-dump failed)").to_string());
+                            g.store(true, Ordering::SeqCst);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    };
+                    g.store(false, Ordering::SeqCst);
                     let found: Vec<AppInfo> = apps_in(&dump).into_iter().filter(|a| app_matches(&want, a)).collect();
                     for (ser, r, _) in rd.lock().unwrap().iter_mut() {
                         if r.noted || r.alive.load(Ordering::SeqCst) { continue; }
@@ -733,7 +744,7 @@ impl Stream {
             }
             for (_, mut r, _) in std::mem::take(&mut *rd.lock().unwrap()) { r.stop(); }
         });
-        Stream { queue, stop, error, handle: Some(handle), readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost, gone: Default::default() }
+        Stream { queue, stop, error, handle: Some(handle), readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost, gone }
     }
 }
 

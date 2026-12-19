@@ -22,6 +22,8 @@
  "could not write the file: {err}": "无法写入文件：{err}",
  "The microphone was disconnected": "麦克风已断开",
  "The sound device was disconnected": "音频设备已断开",
+ "The sound device does not answer": "音频设备没有响应",
+ "Could not list the programs that play sound (pw-dump failed)": "无法列出正在播放声音的程序（pw-dump 失败）",
  "could not create the folder: {err}": "无法创建文件夹：{err}",
  "could not move “{path}” to the trash": "无法将“{path}”移到回收站",
  "could not transcribe: {err}": "无法转录：{err}",

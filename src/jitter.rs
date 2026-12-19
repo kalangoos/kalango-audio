@@ -111,9 +111,19 @@ impl Pacer {
 /// The margin kept under the largest burst: how late a burst may come without a gap (20 ms).
 pub const PREBUFFER: usize = 2 * CHUNK;
 /// The most the buffer waits for before giving sound, whatever the bursts were (400 ms: bursts of 8192 frames fit).
+/// This is not a ceiling of the delay: when the sound starts again after a silence, the delay is what waits in the queue
+/// then, which may be up to the whole queue (QUEUE_FRAMES, 3 s) when a source held its sound and gave it all at once.
+/// From there it comes down slowly (`steer`), with no sound thrown away.
 pub const MAX_PREBUFFER: usize = 40 * CHUNK;
-/// The largest rate change the resampler makes: 500 parts per million.
+/// The largest rate change the resampler makes to follow a clock: 500 parts per million.
 pub const MAX_RATE: f64 = 500e-6;
+/// The rate used to bring down a delay left by a burst (more than FAR above the level to keep): 1500 parts per million,
+/// 1.5 ms less delay each second, a pitch 2.6 cents higher meanwhile. Nothing is cut: no jump is heard.
+pub const CATCH_RATE: f64 = 1500e-6;
+const FAR: f64 = 960.0;
+/// Each window the largest burst remembered loses one part in this many, down to the largest burst of that window: a
+/// burst that does not come again is forgotten (half of it in a minute and a half), and the delay kept for it goes.
+const FORGET: usize = 128;
 /// The level may sit this far from the one being kept before the resampler does anything (5 ms: bursts that come a
 /// little late move the lowest level about that much).
 const DEAD: f64 = 240.0;
@@ -163,6 +173,8 @@ pub struct Jitter {
     seen: usize,
     last_us: u64,
     burst: usize,
+    /// the most it grew between two pulls on time in the current window
+    recent: usize,
     /// the lowest level after a pull in the current window of WINDOW pulls, and how many of them went
     low: usize,
     pulls: u32,
@@ -180,7 +192,7 @@ pub struct Jitter {
 
 impl Default for Jitter {
     fn default() -> Jitter {
-        Jitter { primed: false, seen: 0, last_us: 0, burst: 0, low: usize::MAX, pulls: 0, want: None, level: 0.0, rate: 0.0, toward: 1.0, frac: 0.0, past: [[0.0; 2]; HALF - 1] }
+        Jitter { primed: false, seen: 0, last_us: 0, burst: 0, recent: 0, low: usize::MAX, pulls: 0, want: None, level: 0.0, rate: 0.0, toward: 1.0, frac: 0.0, past: [[0.0; 2]; HALF - 1] }
     }
 }
 
@@ -197,7 +209,8 @@ impl Jitter {
     pub fn pull(&mut self, q: &mut VecDeque<Frame>, out: &mut [Frame], now_us: u64) -> usize {
         let n = out.len();
         if q.len() > self.seen && now_us.saturating_sub(self.last_us) <= ON_TIME_US {
-            self.burst = self.burst.max((q.len() - self.seen).min(MAX_PREBUFFER));
+            let grew = (q.len() - self.seen).min(MAX_PREBUFFER);
+            (self.burst, self.recent) = (self.burst.max(grew), self.recent.max(grew));
         }
         self.last_us = now_us;
         if !self.primed {
@@ -287,15 +300,24 @@ impl Jitter {
     fn steer(&mut self) {
         let low = self.low as f64;
         (self.low, self.pulls) = (usize::MAX, 0);
+        // a burst that does not come again is forgotten slowly
+        self.burst = self.recent.max(self.burst - self.burst.div_ceil(FORGET));
+        self.recent = 0;
+        // the level kept is the one the sound settled at, but never more than the bursts seen need (two of the largest,
+        // the margin and a block). After a source held its sound and gave it all at once, much more than that waits:
+        // the level kept comes down with the memory of the burst, and the resampler follows it
+        let ceiling = (2 * self.burst + PREBUFFER + CHUNK) as f64;
         let Some(want) = self.want else {
-            (self.want, self.level) = (Some(low), low);
+            (self.want, self.level) = (Some(low.min(ceiling)), low);
             return;
         };
+        let want = want.min(ceiling);
+        self.want = Some(want);
         self.level += (low - self.level) * SMOOTH;
         let err = self.level - want;
         let over = if err > DEAD { err - DEAD } else if err < -DEAD { err + DEAD } else { 0.0 };
-        // (more waiting than wanted: read a little faster; less: a little slower)
-        self.rate = (over / FULL * MAX_RATE).clamp(-MAX_RATE, MAX_RATE);
+        // (more waiting than wanted: read a little faster; less: a little slower; far more: faster still)
+        self.rate = if over > FAR { CATCH_RATE } else { (over / FULL * MAX_RATE).clamp(-MAX_RATE, MAX_RATE) };
         if self.rate != 0.0 {
             self.toward = self.rate.signum();
             STATS[7].fetch_max((self.rate.abs() * 1e6).round() as u64, Ordering::Relaxed);

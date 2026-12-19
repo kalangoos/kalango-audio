@@ -22,6 +22,8 @@
  "could not write the file: {err}": "не удалось записать файл: {err}",
  "The microphone was disconnected": "Микрофон отключён",
  "The sound device was disconnected": "Звуковое устройство отключено",
+ "The sound device does not answer": "Звуковое устройство не отвечает",
+ "Could not list the programs that play sound (pw-dump failed)": "Не удалось получить список программ, воспроизводящих звук (сбой pw-dump)",
  "could not create the folder: {err}": "не удалось создать папку: {err}",
  "could not move “{path}” to the trash": "не удалось переместить «{path}» в корзину",
  "could not transcribe: {err}": "не удалось расшифровать: {err}",

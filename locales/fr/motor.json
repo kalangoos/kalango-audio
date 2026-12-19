@@ -22,6 +22,8 @@
  "could not write the file: {err}": "impossible d'écrire le fichier : {err}",
  "The microphone was disconnected": "Le microphone a été déconnecté",
  "The sound device was disconnected": "Le périphérique audio a été déconnecté",
+ "The sound device does not answer": "Le périphérique audio ne répond pas",
+ "Could not list the programs that play sound (pw-dump failed)": "Impossible de lister les programmes qui jouent du son (échec de pw-dump)",
  "could not create the folder: {err}": "impossible de créer le dossier : {err}",
  "could not move “{path}” to the trash": "impossible de mettre « {path} » à la corbeille",
  "could not transcribe: {err}": "impossible de transcrire : {err}",
