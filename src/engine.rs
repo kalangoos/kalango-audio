@@ -53,6 +53,9 @@ pub struct Shared {
     /// a loss is told on the recorders that record that source, and on no other
     pub capture_lost: Mutex<HashMap<u64, u64>>,
     feeds: Mutex<HashMap<u64, Vec<u64>>>,
+    /// the capturing blocks whose device is not there (it does not open, or was disconnected), with what to say: told
+    /// on the recorders that record them, for as long as it lasts
+    pub capture_gone: Mutex<HashMap<u64, String>>,
 }
 
 /// For every recorder, the blocks that capture sound (a device, a program) and reach it through the connections.
@@ -270,37 +273,60 @@ fn reservations_file() -> std::path::PathBuf {
 
 static RESERVATIONS: Mutex<()> = Mutex::new(());
 
+/// The line of the list for a file reserved by process `pid`: the process, the file's device and inode numbers, when it
+/// was last written and when it was created (nanoseconds; 0 where the system does not say), and its path with the
+/// folder's links resolved. None when the file is not there or is not a plain file.
+fn reservation_line(pid: u32, path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let folder = std::fs::canonicalize(path.parent()?).ok()?;
+    let real = folder.join(path.file_name()?);
+    let m = std::fs::symlink_metadata(&real).ok()?;
+    if !m.is_file() { return None; }
+    let born = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    Some(format!("{pid}\t{}\t{}\t{}\t{born}\t{}", m.dev(), m.ino(), m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128, real.to_string_lossy()))
+}
+
 fn note_reservation(list: &std::path::Path, path: &std::path::Path) {
     let _g = RESERVATIONS.lock().unwrap();
+    let Some(line) = reservation_line(std::process::id(), path) else { return };
     if let Some(dir) = list.parent() { let _ = std::fs::create_dir_all(dir); }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(list) {
-        let _ = writeln!(f, "{}\t{}", std::process::id(), path.to_string_lossy());
-    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(list) { let _ = writeln!(f, "{line}"); }
 }
 
 fn forget_reservation(list: &std::path::Path, path: &std::path::Path) {
     let _g = RESERVATIONS.lock().unwrap();
     let Ok(text) = std::fs::read_to_string(list) else { return };
-    let mine = format!("{}\t{}", std::process::id(), path.to_string_lossy());
-    let rest: String = text.lines().filter(|l| *l != mine).map(|l| format!("{l}\n")).collect();
+    let real = path.parent().and_then(|p| std::fs::canonicalize(p).ok()).zip(path.file_name()).map(|(folder, name)| folder.join(name)).unwrap_or_else(|| path.to_path_buf());
+    let (pid, real) = (std::process::id().to_string(), real.to_string_lossy().to_string());
+    let mine = |l: &str| { let f: Vec<&str> = l.splitn(6, '\t').collect(); f.len() == 6 && f[0] == pid && f[5] == real };
+    let rest: String = text.lines().filter(|l| !mine(l)).map(|l| format!("{l}\n")).collect();
     let _ = std::fs::write(list, rest);
 }
 
-/// Removes the reservations left by programs that are gone (see `reservations_file`). `own_is_gone`: at the start of
-/// the program nothing of this process is reserved yet, so a line with its number is from an older process.
-/// Returns the files removed.
+/// Removes the reservations left by programs that are gone (see `reservations_file`). A file is removed only when all
+/// of this holds: the process that reserved it is gone; the path, with no link in its folders, leads to a plain file;
+/// that file is empty; and it is the very file that was reserved (the same device and inode numbers, not written to
+/// and not created again since, by the times the list has). A line that says anything else is dropped and its file is
+/// left alone. `own_is_gone`: at the start of the program nothing of this process is reserved yet, so a line with its
+/// number is from an older process. Returns the files removed.
 pub fn sweep_reservations(list: &std::path::Path, own_is_gone: bool) -> Vec<std::path::PathBuf> {
     let _g = RESERVATIONS.lock().unwrap();
     let Ok(text) = std::fs::read_to_string(list) else { return vec![] };
     let (mut keep, mut removed) = (String::new(), vec![]);
     for line in text.lines() {
-        let Some((pid, path)) = line.split_once('\t') else { continue };
-        let Ok(pid) = pid.parse::<i32>() else { continue };
+        let f: Vec<&str> = line.splitn(6, '\t').collect();
+        if f.len() != 6 { continue; }
+        // (process numbers 0, 1 and negative ones are never a program of ours: such a line is not believed)
+        let Ok(pid) = f[0].parse::<i32>() else { continue };
+        if pid <= 1 { continue; }
         // (kill with signal 0 asks only whether the process is there; "not permitted" means it is)
-        let there = pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
+        let there = unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
         if there && !(own_is_gone && pid == std::process::id() as i32) { keep.push_str(line); keep.push('\n'); continue; }
-        let path = std::path::PathBuf::from(path);
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) && std::fs::remove_file(&path).is_ok() { removed.push(path); }
+        let path = std::path::PathBuf::from(f[5]);
+        // the file as it is now says the same as the line did when it was reserved (a path that goes through a link
+        // now does not: the line has the path with its folders resolved), and it is empty
+        let same = reservation_line(pid as u32, &path).is_some_and(|now| now == line);
+        if same && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) && std::fs::remove_file(&path).is_ok() { removed.push(path); }
     }
     let _ = std::fs::write(list, keep);
     removed
@@ -778,7 +804,8 @@ impl RecFile {
         RecFile { tx: Some(tx), status, frames: 0, lost: 0, handle: Some(handle), closing: closing.clone(), all: all.0.clone(), all_limit: all.1, own: all.2 }
     }
 
-    fn open(sh: &Arc<Shared>, b: &Block, session: &str, counter: u32) -> RecFile {
+    /// `written`: counts of bytes written that outlive this file (the recorder's totals), added to as this file grows.
+    fn open(sh: &Arc<Shared>, b: &Block, session: &str, counter: u32, written: [Arc<AtomicU64>; 2]) -> RecFile {
         let (sh2, b2, session, rate) = (sh.clone(), b.clone(), session.to_string(), sh.session_rate.load(Ordering::Relaxed));
         RecFile::start(&sh.closing, WRITER_BLOCKS, (&sh.writers_queued, ALL_WRITERS_BLOCKS, OWN_BLOCKS), move |rx, st| {
             let rec = match open_recording(&b2, &session, counter, rate) {
@@ -799,10 +826,11 @@ impl RecFile {
             let mut rec = Some(rec);
             for (data, depth, dither) in rx {
                 let Some(r) = rec.as_mut() else { continue };
-                let t = Instant::now();
+                let (t, before) = (Instant::now(), r.bytes);
                 write_frames(r, &data, depth, dither);
                 sh2.slowest_write_us.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                 st.bytes.store(r.bytes, Ordering::Relaxed);
+                for count in &written { count.fetch_add(r.bytes.saturating_sub(before), Ordering::Relaxed); }
                 if r.failed.is_some() {
                     if let Some(e) = end_file(&sh2, b2.id, rec.take().unwrap()) { fail(e); }
                 }
@@ -847,7 +875,8 @@ impl Drop for RecFile {
 /// What the person is told on the recorder when sound was lost: a file that could not be written, time the engine
 /// skipped, a writer that could not keep up, sound that did not arrive from what is being captured.
 fn loss_note(error: Option<&str>, skipped_us: u64, unwritten: u64, capture_lost: u64) -> Option<String> {
-    let secs = |v: f64| format!("{:.1}", v.max(0.1));
+    // (tenths of a second; a loss shorter than that with two decimals, so that 5 ms are not called 0.1 s)
+    let secs = |v: f64| if v >= 0.095 { format!("{v:.1}") } else { format!("{:.2}", v.max(0.01)) };
     let mut parts: Vec<String> = error.iter().map(|e| e.to_string()).collect();
     if skipped_us > 0 { parts.push(trf("The computer could not keep up: {secs} s of sound were skipped", &[("secs", secs(skipped_us as f64 / 1e6))])); }
     if unwritten > 0 { parts.push(trf("The disk could not keep up: {secs} s of sound were not recorded", &[("secs", secs(unwritten as f64 / SR as f64))])); }
@@ -883,6 +912,16 @@ struct RecState {
     /// the same for captured sound that was lost before it reached the engine (frames)
     capture_lost: u64,
     seen_capture: HashMap<u64, u64>,
+    /// bytes written to all the files of this recording (what "stop after this size" looks at), and to the files of the
+    /// part being shown: a part is one file, or several when the recorder itself went on in a new file because a WAV or
+    /// AIFF was getting too big for its header (`rolled`). The time and the size on the screen are the part's: they
+    /// start again when the person splits the recording, and do not when the recorder changes files by itself
+    all_bytes: Arc<AtomicU64>,
+    part_bytes: Arc<AtomicU64>,
+    part_frames: u64,
+    rolled: bool,
+    /// the file that is open goes on from the one before (so that, if it cannot be opened, the next try does too)
+    continued: bool,
     /// why a file stopped being written; the files being finished, whose writers may still say so
     write_error: Option<String>,
     closed: Vec<Arc<FileStatus>>,
@@ -1134,6 +1173,7 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
         *sh.feeds.lock().unwrap() = capture_sources(&blocks);
         let session = sh.session_name.lock().unwrap().clone();
         rt.retain(|id, _| blocks.iter().any(|b| b.id == *id));
+        sh.capture_gone.lock().unwrap().retain(|id, _| blocks.iter().any(|b| b.id == *id && b.enabled));
         tick.locks = us(work_start);
 
         // order: sources first, then follow the wires
@@ -1172,6 +1212,10 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                             let mut errs = sh.errors.lock().unwrap();
                             match st.error.lock().unwrap().clone() { Some(e) => { errs.insert(id, e); } None => { errs.remove(&id); } }
                         }
+                        {
+                            let mut gone = sh.capture_gone.lock().unwrap();
+                            match st.gone_text() { Some(e) => { gone.insert(id, e); } None => { gone.remove(&id); } }
+                        }
                         st.take(&mut out, now_us);
                         let lost = st.take_lost();
                         if lost > 0 { *sh.capture_lost.lock().unwrap().entry(id).or_default() += lost; }
@@ -1180,12 +1224,13 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                             let st2 = r.stream2.get_or_insert_with(|| Stream::start("default", true));
                             let mut input = vec![[0f32; 2]; out.len()];
                             st2.take(&mut input, now_us);
+                            if let Some(e) = st2.gone_text() { sh.capture_gone.lock().unwrap().insert(id, e); }
                             let lost = st2.take_lost();
                             if lost > 0 { *sh.capture_lost.lock().unwrap().entry(id).or_default() += lost; }
                             out = combine_app_input(&out, &input, b.p.num("split_channels", 0.0) > 0.5);
                         } else { r.stream2 = None; }
                     }
-                } else { r.stream = None; r.stream2 = None; }
+                } else { r.stream = None; r.stream2 = None; sh.capture_gone.lock().unwrap().remove(&id); }
             } else if b.enabled {
                 match b.kind.as_str() {
                     "device_output" => {
@@ -1196,7 +1241,7 @@ fn run(sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                             r.device = dev;
                         }
                         let st = r.stream.as_ref().unwrap();
-                        if let Some(e) = st.error.lock().unwrap().clone() { sh.errors.lock().unwrap().insert(id, e); }
+                        match st.error.lock().unwrap().clone() { Some(e) => { sh.errors.lock().unwrap().insert(id, e); } None => { sh.errors.lock().unwrap().remove(&id); } }
                         let mut q = st.queue.lock().unwrap();
                         for f in &out { q.push_back([f[0] * g, f[1] * g]); }
                         while q.len() > 9600 { q.pop_front(); }
@@ -1374,23 +1419,26 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
     let p = &b.p;
     let rs = r.rs.get_or_insert_with(|| RecState {
         rec: None, unwritten: 0, failed: None, open_error: None, skipped_us: 0, seen_skipped_us: sh.skipped_us.load(Ordering::Relaxed),
-        capture_lost: 0, seen_capture: sh.capture_lost.lock().unwrap().clone(), write_error: None, closed: vec![], counter: 0, silent_frames: 0, silent_state: false, finished: false,
+        capture_lost: 0, seen_capture: sh.capture_lost.lock().unwrap().clone(), all_bytes: Default::default(), part_bytes: Default::default(), part_frames: 0, rolled: false, continued: false, write_error: None, closed: vec![], counter: 0, silent_frames: 0, silent_state: false, finished: false,
         last_split_req: p.num("split_req", 0.0), elapsed_total: 0.0, file_started: false,
     });
     let status_key = b.id;
     let paused = p.num("pause", 0.0) > 0.5;
     let depth = p.num("depth", 16.0) as u16;
     let mut state = "recording";
-    // time the engine skipped since the last pass is missing from the file that was open then (and from no other)
+    // time the engine skipped since the last pass is missing from the file that was open then and is being written to
+    // now (and from no other: not from a file opened in this pass, not while the recorder is paused or waits in silence)
+    let was_open = rs.rec.is_some();
     let skipped = sh.skipped_us.load(Ordering::Relaxed);
-    if rs.rec.is_some() { rs.skipped_us += skipped - rs.seen_skipped_us; }
+    let skipped_now = skipped - rs.seen_skipped_us;
     rs.seen_skipped_us = skipped;
-    // sound a capture lost since the last pass is missing from the file that was open then, when that capture reaches
-    // this recorder through the connections (and from no other recorder's file)
+    // the same for sound a capture lost since the last pass, when that capture reaches this recorder through the
+    // connections (and not for any other recorder)
     let mine = sh.feeds.lock().unwrap().get(&b.id).cloned().unwrap_or_default();
+    let mut capture_lost_now = 0;
     for (source, total) in sh.capture_lost.lock().unwrap().iter() {
         let seen = rs.seen_capture.insert(*source, *total).unwrap_or(0);
-        if rs.rec.is_some() && mine.contains(source) { rs.capture_lost += total - seen; }
+        if mine.contains(source) { capture_lost_now += total - seen; }
     }
     // a file that stopped being written (the disk is full, the encoder went away): its writer closed it with what it
     // had. The recorder stops and says why, instead of going on as if it recorded, or opening file after file
@@ -1437,6 +1485,7 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
         if let Some(e) = rs.rec.as_ref().and_then(|rec| rec.error()) {
             (rs.rec, rs.failed, rs.open_error) = (None, Some(Instant::now()), Some(e));
             rs.counter -= 1;
+            rs.rolled = rs.continued;
         }
         if rs.rec.is_none() && rs.failed.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             let e = rs.open_error.clone().unwrap_or_default();
@@ -1446,7 +1495,10 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
         if rs.rec.is_none() {
             rs.counter += 1;
             let t = Instant::now();
-            (rs.rec, rs.failed, rs.file_started) = (Some(RecFile::open(sh, b, session, rs.counter)), None, true);
+            // (a new part, unless the recorder itself changed files)
+            if !rs.rolled { (rs.part_bytes, rs.part_frames) = (Default::default(), 0); }
+            (rs.continued, rs.rolled) = (rs.rolled, false);
+            (rs.rec, rs.failed, rs.file_started) = (Some(RecFile::open(sh, b, session, rs.counter, [rs.all_bytes.clone(), rs.part_bytes.clone()])), None, true);
             tick.open += us(t);
         }
         if let Some(rec) = rs.rec.as_mut() {
@@ -1455,14 +1507,19 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
                 rs.unwritten += input.len() as u64;
                 sh.unwritten.fetch_add(input.len() as u64, Ordering::Relaxed);
             }
+            rs.part_frames += input.len() as u64;
+            if was_open { (rs.skipped_us, rs.capture_lost) = (rs.skipped_us + skipped_now, rs.capture_lost + capture_lost_now); }
             sh.most_queued.fetch_max(rec.queued(), Ordering::Relaxed);
             tick.write += us(t);
         }
         // file limits
         let (mut split_now, mut stop_now) = (false, false);
         if let Some(rec) = rs.rec.as_ref() {
-            let secs = rec.frames as f64 / SR as f64;
-            let mb = rec.bytes() as f64 / 1_048_576.0;
+            // (a part's time and size: the file's, or those of the files the recorder itself changed between. Else a
+            // split asked for after more than one file can hold would never come)
+            let _ = rec;
+            let secs = rs.part_frames as f64 / SR as f64;
+            let mb = rs.part_bytes.load(Ordering::Relaxed) as f64 / 1_048_576.0;
             if p.num("split_on", 0.0) > 0.5 {
                 let (is_t, amt) = limit_frames(&p.text("split_unit", "space*1"), p.num("split_size", 5.0));
                 split_now = if is_t { secs >= amt } else { mb >= amt };
@@ -1471,12 +1528,16 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
             if p.num("stop_on", 0.0) > 0.5 {
                 let (is_t, amt) = limit_frames(&p.text("stop_unit", "time*3600"), p.num("stop_size", 1.0));
                 // stops only once the total has gone past the limit, so a one-hour limit gives a full hour
-                stop_now = if is_t { rs.elapsed_total > amt } else { mb > amt };
+                // (the size, like the time, is the whole recording's: every file of it, also when the recorder went on
+                // in a new file by itself. One file's size never reaches a limit of 4 GB or more: it changes files first)
+                stop_now = if is_t { rs.elapsed_total > amt } else { rs.all_bytes.load(Ordering::Relaxed) as f64 / 1_048_576.0 > amt };
             }
         }
         // (a WAV or AIFF goes on in the next file before the size its header cannot say)
         if let Some(rec) = rs.rec.as_ref() {
-            if roll_at(&rec.path()).is_some_and(|size| rec.bytes() + rec.queued() * QUEUED_BLOCK_BYTES >= size) { split_now = true; }
+            if !split_now && !stop_now && roll_at(&rec.path()).is_some_and(|size| rec.bytes() + rec.queued() * QUEUED_BLOCK_BYTES >= size) {
+                (split_now, rs.rolled) = (true, true);
+            }
         }
         if split_now || stop_now {
             if let Some(rec) = rs.rec.take() { { let t = Instant::now(); rs.closed.push(rec.status.clone()); drop(rec); tick.close += us(t); } }
@@ -1484,7 +1545,7 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
         }
     }
     let (file, secs, bytes) = match rs.rec.as_ref() {
-        Some(r) => (r.path(), r.frames as f64 / SR as f64, r.bytes()),
+        Some(r) => (r.path(), rs.part_frames as f64 / SR as f64, rs.part_bytes.load(Ordering::Relaxed)),
         None => (String::new(), 0.0, 0),
     };
     // (a file being tried again after an error says "recording" only once it is open)
@@ -1503,7 +1564,16 @@ fn record(sh: &Arc<Shared>, b: &Block, r: &mut Rt, input: &[Frame], session: &st
     });
     drop(g);
     // sound that was lost is said on the recorder, and stays said
-    if let Some(note) = loss_note(rs.write_error.as_deref(), rs.skipped_us, rs.unwritten, rs.capture_lost) { sh.errors.lock().unwrap().insert(b.id, note); }
+    // and so is a capture of this recorder whose device is not there, for as long as it is not: the file gets silence
+    // for it. The notice is what there is to say now: it goes away when there is nothing (a device that came back)
+    let mut gone: Vec<(u64, String)> = sh.capture_gone.lock().unwrap().iter().filter(|(source, _)| mine.contains(source)).map(|(source, text)| (*source, text.clone())).collect();
+    gone.sort();
+    let mut parts: Vec<String> = gone.into_iter().map(|(_, text)| text).collect();
+    parts.dedup();
+    parts.extend(loss_note(rs.write_error.as_deref(), rs.skipped_us, rs.unwritten, rs.capture_lost));
+    let mut errors = sh.errors.lock().unwrap();
+    if parts.is_empty() { errors.remove(&b.id); } else { errors.insert(b.id, parts.join(" · ")); }
+    drop(errors);
     let _ = lin_to_db(1.0);
 }
 
@@ -1902,28 +1972,56 @@ mod tests {
     }
 
     #[test]
-    fn only_an_empty_file_this_program_reserved_and_whose_process_is_gone_is_removed() {
-        let dir = test_home().join("reservas");
+    fn only_the_very_file_this_program_reserved_still_empty_and_of_a_process_that_is_gone_is_removed() {
+        let dir = std::fs::canonicalize(test_home().parent().unwrap()).unwrap().join(test_home().file_name().unwrap()).join("reservas");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("pasta")).unwrap();
         let list = dir.join("lista");
-        // a process that is gone (it ran and ended), and one that is there and is not this one (the first process)
+        // a process that is gone (it ran and ended), and one that is there and is not this one (the one that runs the tests)
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let gone = child.id();
         child.wait().unwrap();
         let file = |name: &str, content: &[u8]| { let p = dir.join(name); std::fs::write(&p, content).unwrap(); p };
-        let (left_empty, left_written, in_use, not_listed, ours_now) =
-            (file("vazio.mp3", b""), file("gravado.mp3", b"sound"), file("em-uso.mp3", b""), file("de-outro.mp3", b""), file("nosso.mp3", b""));
+        let line = |pid: u32, p: &std::path::Path| reservation_line(pid, p).unwrap();
+        let left_empty = file("vazio.mp3", b"");
+        let written = file("gravado.mp3", b"");
+        let in_use = file("em-uso.mp3", b"");
+        let not_listed = file("de-outro.mp3", b"");
+        let made_again = file("refeito.mp3", b"");
+        let moved_folder = file("pasta/na-pasta.mp3", b"");
+        let wrong_pid = file("pid-errado.mp3", b"");
+        let ours_now = file("nosso.mp3", b"");
+        let mut lines = vec![line(gone, &left_empty), line(gone, &written), line(std::os::unix::process::parent_id(), &in_use), line(gone, &made_again), line(gone, &moved_folder)];
+        // lines nobody of ours wrote: process 0 and -1, a made-up file number, a link, a folder, text
+        lines.push(line(gone, &wrong_pid).replacen(&gone.to_string(), "0", 1));
+        lines.push(line(gone, &wrong_pid).replacen(&gone.to_string(), "-1", 1));
+        lines.push(format!("{gone}\t1\t1\t1\t1\t{}", not_listed.display()));
         std::os::unix::fs::symlink(&not_listed, dir.join("atalho.mp3")).unwrap();
-        std::fs::write(&list, format!("{gone}\t{}\n{gone}\t{}\n1\t{}\n{gone}\t{}\n{gone}\t{}\nnot a line\n", left_empty.display(), left_written.display(),
-            in_use.display(), dir.join("atalho.mp3").display(), dir.join("sumiu.mp3").display())).unwrap();
+        lines.push(format!("{gone}\t1\t1\t1\t1\t{}", dir.join("atalho.mp3").display()));
+        lines.push(format!("{gone}\t1\t1\t1\t1\t{}", dir.join("pasta").display()));
+        lines.push("not a line".into());
+        lines.push(format!("{gone}\t{}", not_listed.display()));
+        std::fs::write(&list, lines.join("\n") + "\n").unwrap();
+        // since the reservation: one file got its sound; one was removed and made again, empty, at the same path; one
+        // folder was swapped for a link to another folder with an empty file of the same name
+        std::fs::write(&written, b"sound").unwrap();
+        std::fs::remove_file(&made_again).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&made_again, b"").unwrap();
+        std::fs::rename(dir.join("pasta"), dir.join("pasta-de-verdade")).unwrap();
+        std::fs::create_dir_all(dir.join("outra")).unwrap();
+        std::fs::write(dir.join("outra/na-pasta.mp3"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.join("outra"), dir.join("pasta")).unwrap();
         note_reservation(&list, &ours_now);
-        // while the program runs: its own reservations stay
+        // while the program runs: only the file that is still the empty one it reserved goes; its own reservations stay
         assert_eq!(sweep_reservations(&list, false), vec![left_empty.clone()]);
-        assert!(!left_empty.exists() && left_written.exists() && in_use.exists() && not_listed.exists() && ours_now.exists() && dir.join("atalho.mp3").exists());
-        assert_eq!(std::fs::read(&left_written).unwrap(), b"sound");
+        for kept in [&written, &in_use, &not_listed, &made_again, &wrong_pid, &ours_now, &dir.join("outra/na-pasta.mp3"), &dir.join("pasta-de-verdade/na-pasta.mp3"), &dir.join("atalho.mp3")] {
+            assert!(kept.exists(), "{kept:?} was removed");
+        }
+        assert!(!left_empty.exists());
+        assert_eq!(std::fs::read(&written).unwrap(), b"sound");
         let kept = std::fs::read_to_string(&list).unwrap();
-        assert_eq!(kept.lines().count(), 2, "{kept}");
+        assert_eq!(kept.lines().count(), 2, "the one in use and ours: {kept}");
         // an encoder that wrote: the reservation is forgotten, and the file is never touched again
         std::fs::write(&ours_now, b"encoded").unwrap();
         forget_reservation(&list, &ours_now);
@@ -1933,6 +2031,112 @@ mod tests {
         note_reservation(&list, &ours_now);
         assert_eq!(sweep_reservations(&list, true), vec![ours_now.clone()]);
         assert!(in_use.exists() && not_listed.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_after_a_size_counts_every_file_of_the_recording_and_the_screen_goes_on_across_a_change_of_file() {
+        let dir = test_home().join("parar-por-tamanho");
+        let _ = std::fs::remove_dir_all(&dir);
+        // the recorder changes files by itself at 400 kB (the 4 GB of the real thing), and is asked to stop after 1 MB
+        ROLL_AT_TEST.lock().unwrap().push((dir.to_string_lossy().to_string(), 400_000));
+        let mut s = tone_into_recorders(1, "WAV", &dir);
+        let rec_id = s.blocks.iter().find(|b| b.kind == "recorder").unwrap().id;
+        for b in s.blocks.iter_mut() { if b.id == rec_id { b.p.set("stop_on", 1.0); b.p.set("stop_size", 1.0); b.p.set_text("stop_unit", "space*1"); } }
+        let eng = Engine::start(s.blocks.clone(), &s.name);
+        let sh = eng.shared.clone();
+        // 1 MB of 16-bit stereo is 5.46 s. On the way: the time and the size shown go on across the changes of file
+        let mut shown: Vec<(f64, u64, String)> = vec![];
+        for _ in 0..75 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(st) = sh.rec.lock().unwrap().get(&rec_id) { shown.push((st.seconds, st.bytes, st.state.clone())); }
+        }
+        drop(eng);
+        let recording: Vec<&(f64, u64, String)> = shown.iter().filter(|s| s.2 == "recording").collect();
+        assert!(recording.windows(2).all(|w| w[1].0 >= w[0].0 && w[1].1 >= w[0].1), "the time or the size went back: {recording:?}");
+        let last = recording.last().unwrap();
+        assert!(last.0 > 5.0 && last.1 > 950_000, "shown at the end: {last:?}");
+        assert_eq!(shown.last().unwrap().2, "finished", "{:?}", shown.last());
+        // three files, 1 MB in all (and what was waiting for the writer when the limit was seen: under 0.2 s)
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 3, "{files:?}");
+        let data: u64 = files.iter().map(|f| std::fs::metadata(f).unwrap().len() - 44).sum();
+        assert!((1_048_576 - 200..1_048_576 + 40_000).contains(&data), "{data} bytes of sound in the three files");
+        assert_eq!(sh.events.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_split_by_time_comes_at_its_time_also_when_the_recorder_changed_files_on_the_way() {
+        let dir = test_home().join("dividir-com-troca");
+        let _ = std::fs::remove_dir_all(&dir);
+        // the recorder changes files by itself before 400 kB (2 s of 16-bit stereo); the person asked for a part every 3 s
+        ROLL_AT_TEST.lock().unwrap().push((dir.to_string_lossy().to_string(), 400_000));
+        let mut s = tone_into_recorders(1, "WAV", &dir);
+        for b in s.blocks.iter_mut() { if b.kind == "recorder" { b.p.set("split_on", 1.0); b.p.set("split_size", 3.0); b.p.set_text("split_unit", "time*1"); } }
+        let eng = Engine::start(s.blocks.clone(), &s.name);
+        std::thread::sleep(Duration::from_millis(4200));
+        drop(eng);
+        // the file the recorder closed by itself (the biggest, a little under 400 kB) and the one after it, up to the
+        // split, hold 3 s between them: 576,000 bytes and two headers. (With the time of the file alone, no file ever
+        // got to 3 s and the split never came: two files of almost 400 kB, and the rest.)
+        let mut sizes: Vec<u64> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.metadata().unwrap().len()).collect();
+        sizes.sort();
+        assert_eq!(sizes.len(), 3, "{sizes:?}");
+        assert!(sizes[..2].iter().any(|next| (sizes[2] + next).abs_diff(576_088) <= 3_840), "{sizes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capture_that_is_gone_is_said_on_its_recorders_while_it_lasts_and_losses_are_not_counted_while_paused() {
+        let dir = test_home().join("captura-sumiu");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = crate::model::Session::new("S");
+        let (device, tone) = (s.add_block("device_input", 1.0, 1.0), s.add_block("test_tone", 1.0, 3.0));
+        let (ra, rt) = (test_recorder(&mut s, &dir, "a"), test_recorder(&mut s, &dir, "t"));
+        s.connect(device, ra);
+        s.connect(tone, rt);
+        let sh = Arc::new(Shared::default());
+        *sh.feeds.lock().unwrap() = capture_sources(&s.blocks);
+        let rt_new = || Rt { dsp: Dsp::default(), rs: None, stream: None, stream2: None, device: String::new(), sink: None, started: None, tf_tx: None };
+        let (mut ra_rt, mut rt_rt) = (rt_new(), rt_new());
+        let (mut tick, block) = (SlowTick::default(), vec![[0.1f32; 2]; CHUNK]);
+        let block_of = |id: u64, s: &crate::model::Session| s.blocks.iter().find(|b| b.id == id).unwrap().clone();
+        let mut pass = |s: &crate::model::Session, a: &mut Rt, t: &mut Rt| {
+            record(&sh, &block_of(ra, s), a, &block, "S", &mut tick);
+            record(&sh, &block_of(rt, s), t, &block, "S", &mut tick);
+        };
+        pass(&s, &mut ra_rt, &mut rt_rt);
+        assert!(sh.errors.lock().unwrap().is_empty());
+        // the microphone is unplugged: its recorder says so, the other does not; plugged in again: the notice goes away
+        let said = tr("The microphone was disconnected").to_string();
+        sh.capture_gone.lock().unwrap().insert(device, said.clone());
+        pass(&s, &mut ra_rt, &mut rt_rt);
+        assert_eq!(sh.errors.lock().unwrap().clone(), HashMap::from([(ra, said.clone())]));
+        assert_eq!(sh.rec.lock().unwrap().get(&ra).unwrap().state, "recording", "it goes on recording, in silence");
+        sh.capture_gone.lock().unwrap().clear();
+        pass(&s, &mut ra_rt, &mut rt_rt);
+        assert!(sh.errors.lock().unwrap().is_empty(), "{:?}", sh.errors.lock().unwrap());
+        // paused: what the device loses and what the engine skips meanwhile is not missing from the file
+        for b in s.blocks.iter_mut() { if b.id == ra { b.p.set("pause", 1.0); } }
+        pass(&s, &mut ra_rt, &mut rt_rt);
+        sh.capture_lost.lock().unwrap().insert(device, 96_000);
+        sh.skipped_us.store(3_000_000, Ordering::Relaxed);
+        pass(&s, &mut ra_rt, &mut rt_rt);
+        for b in s.blocks.iter_mut() { if b.id == ra { b.p.set("pause", 0.0); } }
+        pass(&s, &mut ra_rt, &mut rt_rt);
+        let notes = sh.errors.lock().unwrap().clone();
+        assert!(notes.get(&ra).is_none(), "{notes:?}");
+        // (the recorder of the tone was recording all along: the time skipped is missing from its file)
+        assert!(notes.get(&rt).is_some_and(|n| n.contains("3.0")), "{notes:?}");
+        // and what is lost after the pause is counted
+        *sh.capture_lost.lock().unwrap().get_mut(&device).unwrap() += 48_000;
+        pass(&s, &mut ra_rt, &mut rt_rt);
+        assert_eq!(sh.errors.lock().unwrap().get(&ra), Some(&trf("The sound source could not keep up: {secs} s of sound were lost", &[("secs", "1.0".to_string())])));
+        // a loss too short for tenths of a second is not rounded up to 0.1 s
+        assert!(loss_note(None, 0, 0, 240).unwrap().contains("0.01") && loss_note(None, 0, 0, 4_800).unwrap().contains("0.1"));
+        drop((ra_rt, rt_rt));
+        for h in std::mem::take(&mut *sh.closing.lock().unwrap()) { h.join().unwrap(); }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

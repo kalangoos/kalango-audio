@@ -79,6 +79,8 @@ pub struct Stream {
     /// because a queue was full, dropped by the device (an overrun), or played by a stream while its reader was dead.
     /// Silence is never counted: a program that pauses and sound that is late look the same from here.
     lost: Arc<AtomicU64>,
+    /// a device that cannot be opened or was disconnected (`error` says which): see `gone_text`
+    gone: Arc<AtomicBool>,
 }
 
 type Readers = Arc<Mutex<Vec<(String, Reader, Jitter)>>>;
@@ -112,43 +114,139 @@ impl Stream {
     }
 
     pub fn start(device: &str, capture: bool) -> Stream {
+        Stream::start_on(Box::new(AlsaDevice { name: device.to_string(), capture, pcm: None }), capture)
+    }
+
+    /// A device's stream: `device` is ALSA, or a scripted device in the tests.
+    pub(crate) fn start_on(mut device: Box<dyn Device>, capture: bool) -> Stream {
         let queue: Queue = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
-        let lost = Arc::new(AtomicU64::new(0));
-        let (q, s, e, dev, lo) = (queue.clone(), stop.clone(), error.clone(), device.to_string(), lost.clone());
-        let handle = std::thread::spawn(move || {
-            let pcm = match open(&dev, capture) {
-                Ok(p) => p,
-                Err(m) => { *e.lock().unwrap() = Some(m); return; }
-            };
-            let a = alsa().unwrap();
-            let mut buf = vec![0f32; CHUNK * 2];
-            while !s.load(Ordering::Relaxed) {
-                unsafe {
-                    if capture {
-                        let n = (a.readi)(pcm.0, buf.as_mut_ptr() as *mut c_void, CHUNK as c_ulong);
-                        // (an overrun: the device threw sound away, and does not say how much. One block at least)
-                        if n < 0 { (a.recover)(pcm.0, n as c_int, 1); lo.fetch_add(CHUNK as u64, Ordering::Relaxed); continue; }
-                        let mut g = q.lock().unwrap();
-                        lo.fetch_add(jitter::push(&mut g, (0..n as usize).map(|i| [buf[2 * i], buf[2 * i + 1]])), Ordering::Relaxed);
-                    } else {
-                        {
-                            let mut g = q.lock().unwrap();
-                            for i in 0..CHUNK {
-                                let f = g.pop_front().unwrap_or([0.0, 0.0]);
-                                buf[2 * i] = f[0].clamp(-1.0, 1.0);
-                                buf[2 * i + 1] = f[1].clamp(-1.0, 1.0);
-                            }
-                        }
-                        let n = (a.writei)(pcm.0, buf.as_ptr() as *const c_void, CHUNK as c_ulong);
-                        if n < 0 { (a.recover)(pcm.0, n as c_int, 1); }
-                    }
+        let (lost, gone) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (q, s, e, lo, g) = (queue.clone(), stop.clone(), error.clone(), lost.clone(), gone.clone());
+        let handle = std::thread::spawn(move || run_device(device.as_mut(), capture, &q, &s, &e, &g, &lo));
+        Stream { queue, stop, error, handle: Some(handle), readers: None, jitter: Mutex::new(Jitter::default()), lost, gone }
+    }
+
+    /// Why this capture gives nothing: its device cannot be opened, or was disconnected. None while it works (and for a
+    /// program's sound, which waits for the program without anything being wrong).
+    pub fn gone_text(&self) -> Option<String> {
+        if self.gone.load(Ordering::SeqCst) { self.error.lock().unwrap().clone() } else { None }
+    }
+}
+
+/// A sound device as its stream's thread uses it.
+pub(crate) trait Device: Send {
+    fn open(&mut self) -> Result<(), String>;
+    /// Reads into `buf` (capture) or writes it (playback): the frames done, or a negative error (-EPIPE: an overrun or
+    /// underrun; anything else: the device has a problem)
+    fn io(&mut self, buf: &mut [f32]) -> i64;
+    /// Tries to make the device work again after `err` (snd_pcm_recover): negative when it could not
+    fn recover(&mut self, err: i64) -> i64;
+    fn close(&mut self);
+}
+
+struct AlsaDevice {
+    name: String,
+    capture: bool,
+    pcm: Option<Pcm>,
+}
+
+impl Device for AlsaDevice {
+    fn open(&mut self) -> Result<(), String> {
+        self.pcm = Some(open(&self.name, self.capture)?);
+        Ok(())
+    }
+    // (a C long is not 64 bits everywhere)
+    #[allow(clippy::unnecessary_cast)]
+    fn io(&mut self, buf: &mut [f32]) -> i64 {
+        let (Some(a), Some(pcm)) = (alsa(), self.pcm.as_ref()) else { return -(libc::ENODEV as i64) };
+        let frames = (buf.len() / 2) as c_ulong;
+        unsafe { if self.capture { (a.readi)(pcm.0, buf.as_mut_ptr() as *mut c_void, frames) as i64 } else { (a.writei)(pcm.0, buf.as_ptr() as *const c_void, frames) as i64 } }
+    }
+    fn recover(&mut self, err: i64) -> i64 {
+        let (Some(a), Some(pcm)) = (alsa(), self.pcm.as_ref()) else { return err };
+        unsafe { (a.recover)(pcm.0, err as c_int, 1) as i64 }
+    }
+    fn close(&mut self) {
+        if let (Some(a), Some(pcm)) = (alsa(), self.pcm.take()) { unsafe { (a.close)(pcm.0); } }
+    }
+}
+
+/// How long the device's thread waits before opening again a device that is not there: 0.25 s, then twice that each
+/// time, up to 2 s. (Without a wait, a device unplugged in the middle made this loop spin on its error.)
+const DEVICE_FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+const DEVICE_LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// After this many errors in a row with nothing read or written in between, the device is taken for gone.
+const DEVICE_ERRORS: u32 = 3;
+
+/// What the person reads when a device that was working is not there any more.
+fn disconnected(capture: bool) -> String {
+    if capture { tr("The microphone was disconnected").to_string() } else { tr("The sound device was disconnected").to_string() }
+}
+
+/// The thread of a device's stream. Reads the device into the queue (or plays the queue). On an error it tries to
+/// recover; an overrun that was recovered from lost the sound the device had since the last read, which is counted in
+/// `lost` by the clock (that much time went by without a read). Any other error, or a recovery that fails, means the
+/// device is gone (unplugged, switched off): `gone` and `error` say so, nothing is counted as lost (the engine records
+/// silence for it, in step with the other sources), and the device is opened again after a wait, for as long as the
+/// stream lives: when it comes back the sound goes on.
+fn run_device(dev: &mut dyn Device, capture: bool, q: &Queue, stop: &AtomicBool, error: &Mutex<Option<String>>, gone: &AtomicBool, lost: &AtomicU64) {
+    let pause = |time: std::time::Duration| {
+        let until = std::time::Instant::now() + time;
+        while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(20)); }
+    };
+    let mut buf = vec![0f32; CHUNK * 2];
+    let (mut wait, mut worked) = (DEVICE_FIRST_WAIT, false);
+    while !stop.load(Ordering::Relaxed) {
+        if let Err(why) = dev.open() {
+            // (a device that worked and cannot be opened now was disconnected; one that never opened says why)
+            *error.lock().unwrap() = Some(if worked { disconnected(capture) } else { why });
+            gone.store(true, Ordering::SeqCst);
+            pause(wait);
+            wait = (wait * 2).min(DEVICE_LONGEST_WAIT);
+            continue;
+        }
+        let (mut last_ok, mut errors) = (std::time::Instant::now(), 0u32);
+        while !stop.load(Ordering::Relaxed) {
+            if !capture {
+                let mut g = q.lock().unwrap();
+                for i in 0..CHUNK {
+                    let f = g.pop_front().unwrap_or([0.0, 0.0]);
+                    buf[2 * i] = f[0].clamp(-1.0, 1.0);
+                    buf[2 * i + 1] = f[1].clamp(-1.0, 1.0);
                 }
             }
-            unsafe { (a.close)(pcm.0); }
-        });
-        Stream { queue, stop, error, handle: Some(handle), readers: None, jitter: Mutex::new(Jitter::default()), lost }
+            let n = dev.io(&mut buf);
+            if n >= 0 {
+                if capture {
+                    let over = jitter::push(&mut q.lock().unwrap(), (0..(n as usize).min(CHUNK)).map(|i| [buf[2 * i], buf[2 * i + 1]]));
+                    lost.fetch_add(over, Ordering::Relaxed);
+                }
+                if errors > 0 || !worked || gone.load(Ordering::SeqCst) {
+                    *error.lock().unwrap() = None;
+                    gone.store(false, Ordering::SeqCst);
+                }
+                (last_ok, errors, worked, wait) = (std::time::Instant::now(), 0, true, DEVICE_FIRST_WAIT);
+                continue;
+            }
+            errors += 1;
+            if errors <= DEVICE_ERRORS && dev.recover(n) >= 0 {
+                // an overrun, recovered from: what the device held since the last read is gone
+                if capture && n == -(libc::EPIPE as i64) {
+                    lost.fetch_add(unread_frames(last_ok.elapsed()), Ordering::Relaxed);
+                    last_ok = std::time::Instant::now();
+                }
+                continue;
+            }
+            break;
+        }
+        dev.close();
+        if stop.load(Ordering::Relaxed) { break; }
+        *error.lock().unwrap() = Some(disconnected(capture));
+        gone.store(true, Ordering::SeqCst);
+        pause(wait);
+        wait = (wait * 2).min(DEVICE_LONGEST_WAIT);
     }
 }
 
@@ -196,12 +294,16 @@ pub struct AppInfo {
 }
 
 /// Audio-playing programs right now (PipeWire output streams), found with `pw-dump`.
-pub fn list_apps() -> Vec<AppInfo> {
-    let out = match std::process::Command::new("pw-dump").stderr(std::process::Stdio::null()).output() {
-        Ok(o) => o,
-        Err(_) => return vec![],
-    };
-    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) { Ok(v) => v, Err(_) => return vec![] };
+pub fn list_apps() -> Vec<AppInfo> { apps_in(&pw_dump().unwrap_or_default()) }
+
+/// What pw-dump says now. None when it could not be asked or did not answer with a list: nothing is known then, which
+/// is not the same as no program playing.
+fn pw_dump() -> Option<serde_json::Value> {
+    let out = std::process::Command::new("pw-dump").stderr(std::process::Stdio::null()).output().ok()?;
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).ok().filter(|v| v.is_array())
+}
+
+fn apps_in(v: &serde_json::Value) -> Vec<AppInfo> {
     let mut apps = vec![];
     for o in v.as_array().cloned().unwrap_or_default() {
         let p = &o["info"]["props"];
@@ -403,6 +505,13 @@ fn retry_after(fails: u32) -> std::time::Duration {
     std::time::Duration::from_millis((200u64 << fails.min(10)).min(10_000))
 }
 
+/// How long after a reader ended its stream is read again: at once, the new reader got only silence from a stream that
+/// was playing (measured: a pw-record started up to 30 ms after the other died records zeros; from 50 ms on, the sound).
+/// A reader that died right after starting waits longer each time (`retry_after`).
+fn retry_after_death(fails: u32) -> std::time::Duration {
+    if fails == 0 { std::time::Duration::from_millis(100) } else { retry_after(fails) }
+}
+
 /// Frames a stream played in this long.
 fn unread_frames(time: std::time::Duration) -> u64 { time.as_micros() as u64 * 48 / 1000 }
 
@@ -432,6 +541,8 @@ impl Reader {
                 let mut held = 0usize;
                 loop {
                     match out.read(&mut buf[held..]) {
+                        // (a read cut short by a signal is not the end of the stream)
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             // (a read may end in the middle of a frame: the rest of it comes with the next)
@@ -560,25 +671,29 @@ impl Stream {
             let mut last_scan = std::time::Instant::now() - std::time::Duration::from_secs(5);
             let (mut pending, mut quick) = (false, 0u32);
             // streams whose reader ended right after starting: how many times in a row, and when to try again
-            let mut retry: std::collections::HashMap<String, (u32, std::time::Instant)> = Default::default();
+            // (and whether the new reader is still to be started)
+            let mut retry: std::collections::HashMap<String, (u32, std::time::Instant, bool)> = Default::default();
             // streams that still play and whose reader ended: since when nobody reads them
             let mut unread: std::collections::HashMap<String, std::time::Instant> = Default::default();
             while !s.load(Ordering::Relaxed) {
-                pending |= watch.changed.swap(false, Ordering::SeqCst) || rd.lock().unwrap().iter().any(|(_, r, _)| !r.noted && !r.alive.load(Ordering::SeqCst));
+                pending |= watch.changed.swap(false, Ordering::SeqCst) || rd.lock().unwrap().iter().any(|(_, r, _)| !r.noted && !r.alive.load(Ordering::SeqCst))
+                    || retry.values().any(|(_, at, waiting)| *waiting && std::time::Instant::now() >= *at);
                 let since = last_scan.elapsed().as_millis();
                 if scan_due(since, pending, quick) {
                     quick = if pending { quick + 1 } else { 0 };
                     (last_scan, pending) = (std::time::Instant::now(), false);
                     SCANS.fetch_add(1, Ordering::Relaxed);
-                    let found: Vec<AppInfo> = list_apps().into_iter().filter(|a| app_matches(&want, a)).collect();
+                    // (a listing that failed says nothing: the readers stay as they are, and the next search asks again.
+                    // Taken for "nothing plays", it ended every reader, and their sound was lost without a word)
+                    let Some(dump) = pw_dump() else { std::thread::sleep(std::time::Duration::from_millis(20)); continue };
+                    let found: Vec<AppInfo> = apps_in(&dump).into_iter().filter(|a| app_matches(&want, a)).collect();
                     for (ser, r, _) in rd.lock().unwrap().iter_mut() {
                         if r.noted || r.alive.load(Ordering::SeqCst) { continue; }
                         r.noted = true;
                         if found.iter().any(|a| &a.serial == ser) { unread.entry(ser.clone()).or_insert(r.died.lock().unwrap().unwrap_or_else(std::time::Instant::now)); }
-                        if r.born.elapsed() < DIED_ON_OPENING {
-                            let fails = retry.get(ser).map_or(0, |(n, _)| *n) + 1;
-                            retry.insert(ser.clone(), (fails, std::time::Instant::now() + retry_after(fails)));
-                        } else { retry.remove(ser); }
+                        let died = r.died.lock().unwrap().unwrap_or_else(std::time::Instant::now);
+                        let fails = if r.born.elapsed() < DIED_ON_OPENING { retry.get(ser).map_or(0, |(n, _, _)| *n) + 1 } else { 0 };
+                        retry.insert(ser.clone(), (fails, died + retry_after_death(fails), true));
                     }
                     retry.retain(|ser, _| found.iter().any(|a| &a.serial == ser));
                     let now = std::time::Instant::now();
@@ -586,8 +701,9 @@ impl Stream {
                     // whose reader ended while it still plays gets a new one)
                     let have: Vec<String> = rd.lock().unwrap().iter().filter(|(_, r, _)| r.alive.load(Ordering::SeqCst)).map(|(ser, _, _)| ser.clone()).collect();
                     let new: Vec<(String, Reader, Jitter)> =
-                        found.iter().filter(|a| !have.contains(&a.serial) && retry.get(&a.serial).is_none_or(|(_, at)| now >= *at))
+                        found.iter().filter(|a| !have.contains(&a.serial) && retry.get(&a.serial).is_none_or(|(_, at, _)| now >= *at))
                             .map(|a| (a.serial.clone(), Reader::start(&a.serial, lo.clone()), Jitter::default())).collect();
+                    for (ser, _, _) in &new { if let Some(entry) = retry.get_mut(ser) { entry.2 = false; } }
                     // (a stream that went away stays until the engine took its last sound: its reader is told to end, and
                     // leaves the list with the queue empty)
                     let (gone, none) = {
@@ -617,7 +733,7 @@ impl Stream {
             }
             for (_, mut r, _) in std::mem::take(&mut *rd.lock().unwrap()) { r.stop(); }
         });
-        Stream { queue, stop, error, handle: Some(handle), readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost }
+        Stream { queue, stop, error, handle: Some(handle), readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost, gone: Default::default() }
     }
 }
 

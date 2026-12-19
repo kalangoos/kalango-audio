@@ -20,6 +20,8 @@
  "The disk could not keep up: {secs} s of sound were not recorded": "Il disco non ha tenuto il passo: {secs} s di audio non sono stati registrati",
  "The sound source could not keep up: {secs} s of sound were lost": "La sorgente audio non ha tenuto il passo: {secs} s di audio sono andati persi",
  "could not write the file: {err}": "impossibile scrivere il file: {err}",
+ "The microphone was disconnected": "Il microfono è stato scollegato",
+ "The sound device was disconnected": "Il dispositivo audio è stato scollegato",
  "could not create the folder: {err}": "impossibile creare la cartella: {err}",
  "could not move “{path}” to the trash": "impossibile spostare «{path}» nel cestino",
  "could not transcribe: {err}": "impossibile trascrivere: {err}",

@@ -22,7 +22,22 @@ pub fn selftest(dir: &str) {
     let eng = Engine::start(s.blocks.clone(), &s.name);
     // (KALANGO_AUDIO_SELFTEST_SECS: how long to record, to look for gaps in a longer capture)
     let secs = std::env::var("KALANGO_AUDIO_SELFTEST_SECS").ok().and_then(|v| v.parse::<f64>().ok());
-    std::thread::sleep(std::time::Duration::from_millis(secs.map(|v| (v * 1000.0) as u64).unwrap_or(if app.is_some() { 5000 } else { 2500 })));
+    // (what each block says is printed when it changes, with the time: a notice that comes and goes is seen)
+    let (started, mut said) = (std::time::Instant::now(), std::collections::HashMap::new());
+    let until = started + std::time::Duration::from_millis(secs.map(|v| (v * 1000.0) as u64).unwrap_or(if app.is_some() { 5000 } else { 2500 }));
+    while std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(50).min(until.saturating_duration_since(std::time::Instant::now())));
+        let now = eng.shared.errors.lock().unwrap().clone();
+        if now != said {
+            let mut ids: Vec<&u64> = now.keys().chain(said.keys()).collect();
+            ids.sort();
+            ids.dedup();
+            for k in ids {
+                if now.get(k) != said.get(k) { println!("at {:.1} s block {k} says: {}", started.elapsed().as_secs_f64(), now.get(k).map_or("(nothing more)", |e| e.as_str())); }
+            }
+            said = now;
+        }
+    }
     let st = eng.shared.rec.lock().unwrap().clone();
     for (k, v) in st { println!("recorder {k}: {} {:.2}s {} bytes {}", v.state, v.seconds, v.bytes, v.file); }
     let sh = eng.shared.clone();

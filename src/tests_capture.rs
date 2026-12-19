@@ -9,7 +9,7 @@ fn fed_stream() -> (Stream, Queue) {
     let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
     let reader = fed_reader(&q);
     let readers: Readers = Arc::new(Mutex::new(vec![("1".into(), reader, Jitter::default())]));
-    let stream = Stream { queue: Arc::new(Mutex::new(VecDeque::new())), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None, readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost: Default::default() };
+    let stream = Stream { queue: Arc::new(Mutex::new(VecDeque::new())), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None, readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost: Default::default(), gone: Default::default() };
     (stream, q)
 }
 
@@ -20,7 +20,7 @@ fn fed_reader(q: &Queue) -> Reader {
 /// A device being captured, fed by hand: no ALSA, no thread.
 fn fed_device() -> (Stream, Queue) {
     let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
-    (Stream { queue: q.clone(), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None, readers: None, jitter: Mutex::new(Jitter::default()), lost: Default::default() }, q)
+    (Stream { queue: q.clone(), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None, readers: None, jitter: Mutex::new(Jitter::default()), lost: Default::default(), gone: Default::default() }, q)
 }
 
 /// The tone: this much phase per frame (440 Hz).
@@ -360,6 +360,8 @@ fn a_stream_that_cannot_be_read_is_tried_less_and_less_often() {
     let waits: Vec<u64> = (1..=8).map(|n| retry_after(n).as_millis() as u64).collect();
     assert_eq!(waits, [400, 800, 1600, 3200, 6400, 10_000, 10_000, 10_000]);
     assert_eq!(retry_after(4_000_000_000).as_millis(), 10_000);
+    // a reader that had been reading and ended: its stream is read again 100 ms later, not at once
+    assert_eq!((retry_after_death(0).as_millis(), retry_after_death(1).as_millis()), (100, 400));
 }
 
 #[test]
@@ -390,7 +392,7 @@ fn a_source_that_pauses_loses_nothing_and_a_queue_that_overflows_says_how_much()
         let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
         let readers: Readers = Arc::new(Mutex::new(vec![("1".into(), fed_reader(&q), Jitter::default())]));
         let program = Stream { queue: Arc::new(Mutex::new(VecDeque::new())), stop: Arc::new(AtomicBool::new(false)), error: Arc::new(Mutex::new(None)), handle: None,
-            readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost: Default::default() };
+            readers: Some(readers), jitter: Mutex::new(Jitter::default()), lost: Default::default(), gone: Default::default() };
         assert_eq!(run(&program, &q, pause_ms).0, 0, "a program that paused for {pause_ms} ms, four times");
     }
     // a queue that overflows threw sound away: it says how much
@@ -398,4 +400,121 @@ fn a_source_that_pauses_loses_nothing_and_a_queue_that_overflows_says_how_much()
     assert_eq!(jitter::push(&mut q, tone(jitter::QUEUE_FRAMES + 700)), 700);
     assert_eq!(jitter::push(&mut q, tone(10)), 10);
     assert_eq!(unread_frames(std::time::Duration::from_millis(250)), 12_000);
+}
+
+/// A device for the tests: gives 10 ms of a constant every 10 ms, until the test unplugs it or makes it overrun.
+#[derive(Default)]
+struct FakeState {
+    unplugged: AtomicBool,
+    /// it opens, and every read says "no such device" at once (a card that went away under an open handle)
+    broken: AtomicBool,
+    /// the next read takes this long and then says "overrun"
+    stall_ms: AtomicU64,
+    /// overruns to report at once, one after the other (recovered from each time)
+    storm: AtomicU64,
+    ios: AtomicU64,
+    /// tries to open, and the ones that opened
+    tries: AtomicU64,
+    opens: AtomicU64,
+    closes: AtomicU64,
+}
+struct Fake(Arc<FakeState>);
+impl Device for Fake {
+    fn open(&mut self) -> Result<(), String> {
+        self.0.tries.fetch_add(1, Ordering::SeqCst);
+        if self.0.unplugged.load(Ordering::SeqCst) { return Err("could not open the fake device".into()); }
+        self.0.opens.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn io(&mut self, buf: &mut [f32]) -> i64 {
+        self.0.ios.fetch_add(1, Ordering::SeqCst);
+        if self.0.unplugged.load(Ordering::SeqCst) || self.0.broken.load(Ordering::SeqCst) { return -(libc::ENODEV as i64); }
+        let stall = self.0.stall_ms.swap(0, Ordering::SeqCst);
+        if stall > 0 { std::thread::sleep(std::time::Duration::from_millis(stall)); return -(libc::EPIPE as i64); }
+        if self.0.storm.load(Ordering::SeqCst) > 0 { self.0.storm.fetch_sub(1, Ordering::SeqCst); return -(libc::EPIPE as i64); }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        buf.fill(0.5);
+        (buf.len() / 2) as i64
+    }
+    fn recover(&mut self, err: i64) -> i64 { if err == -(libc::EPIPE as i64) { 0 } else { err } }
+    fn close(&mut self) { self.0.closes.fetch_add(1, Ordering::SeqCst); }
+}
+
+#[test]
+fn a_device_unplugged_says_so_loses_nothing_waits_and_comes_back() {
+    let ms = |n: u64| std::thread::sleep(std::time::Duration::from_millis(n));
+    let state = Arc::new(FakeState::default());
+    let stream = Stream::start_on(Box::new(Fake(state.clone())), true);
+    ms(250);
+    assert!(stream.queue.lock().unwrap().len() > 4_800 && stream.gone_text().is_none() && stream.error.lock().unwrap().is_none());
+    assert_eq!(stream.take_lost(), 0);
+
+    // an overrun after 300 ms without a read, recovered from: about 300 ms of sound are counted, by the clock
+    state.stall_ms.store(300, Ordering::SeqCst);
+    ms(450);
+    let lost = stream.take_lost();
+    assert!((14_000..=16_500).contains(&lost), "{lost} frames for an overrun of 300 ms");
+    assert!(stream.gone_text().is_none());
+
+    // overruns one after the other with nothing read between them: three are recovered from, then the device is
+    // taken for gone and opened again; what is counted is the time that went by, not a block for each
+    stream.queue.lock().unwrap().clear();
+    state.storm.store(12, Ordering::SeqCst);
+    ms(3200);
+    let lost = stream.take_lost();
+    assert!(lost < 4_800, "{lost} frames counted for 12 overruns that took no time");
+    assert_eq!(state.storm.load(Ordering::SeqCst), 0);
+    assert!(stream.gone_text().is_none(), "it works again after the storm");
+
+    // unplugged: said clearly, nothing counted, and the loop waits instead of spinning
+    stream.queue.lock().unwrap().clear();
+    let (ios, tries) = (state.ios.load(Ordering::SeqCst), state.tries.load(Ordering::SeqCst));
+    state.unplugged.store(true, Ordering::SeqCst);
+    ms(1500);
+    assert_eq!(stream.gone_text().as_deref(), Some(tr("The microphone was disconnected")));
+    assert_eq!(stream.take_lost(), 0, "nothing is said to be lost while the device is not there");
+    let (ios, tries) = (state.ios.load(Ordering::SeqCst) - ios, state.tries.load(Ordering::SeqCst) - tries);
+    assert!(ios <= 2 * DEVICE_ERRORS as u64 && (2..=4).contains(&tries), "{ios} reads and {tries} tries to open in 1.5 s unplugged");
+    let waiting = stream.queue.lock().unwrap().len();
+    assert!(waiting < 2 * CHUNK, "{waiting} frames arrived from a device that is not there");
+
+    // plugged in again: within the longest wait the sound is back and the notice is gone
+    stream.queue.lock().unwrap().clear();
+    state.unplugged.store(false, Ordering::SeqCst);
+    ms(2300);
+    assert!(stream.gone_text().is_none() && stream.error.lock().unwrap().is_none());
+    assert!(stream.queue.lock().unwrap().len() > 4_800);
+    assert_eq!(state.opens.load(Ordering::SeqCst), state.closes.load(Ordering::SeqCst) + 1, "every device opened was closed, but the one in use");
+
+    // a device that still opens and whose every read fails at once (what turned 7 s into 5.4 million seconds of "loss"
+    // and kept a core busy): a few reads in 1.5 s, nothing counted, said clearly; and it comes back too
+    let ios = state.ios.load(Ordering::SeqCst);
+    state.broken.store(true, Ordering::SeqCst);
+    ms(1500);
+    let ios = state.ios.load(Ordering::SeqCst) - ios;
+    assert!(ios <= 5, "{ios} reads in 1.5 s from a device whose reads fail");
+    assert_eq!(stream.take_lost(), 0);
+    assert_eq!(stream.gone_text().as_deref(), Some(tr("The microphone was disconnected")));
+    assert_eq!(state.opens.load(Ordering::SeqCst), state.closes.load(Ordering::SeqCst), "a device that failed is closed while it waits");
+    stream.queue.lock().unwrap().clear();
+    state.broken.store(false, Ordering::SeqCst);
+    ms(2300);
+    assert!(stream.gone_text().is_none() && stream.queue.lock().unwrap().len() > 4_800);
+
+    // a device that is not there from the start says why it does not open, and is tried again too
+    let absent = Arc::new(FakeState::default());
+    absent.unplugged.store(true, Ordering::SeqCst);
+    let late = Stream::start_on(Box::new(Fake(absent.clone())), true);
+    ms(100);
+    assert_eq!(late.gone_text().as_deref(), Some("could not open the fake device"));
+    absent.unplugged.store(false, Ordering::SeqCst);
+    ms(700);
+    assert!(late.gone_text().is_none() && late.queue.lock().unwrap().len() > 480);
+    // stopping does not wait for a device that is waiting
+    absent.unplugged.store(true, Ordering::SeqCst);
+    ms(100);
+    let t = std::time::Instant::now();
+    drop(late);
+    drop(stream);
+    assert!(t.elapsed() < std::time::Duration::from_millis(300), "{:?}", t.elapsed());
 }

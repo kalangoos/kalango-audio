@@ -20,6 +20,8 @@
  "The disk could not keep up: {secs} s of sound were not recorded": "Der Datenträger kam nicht hinterher: {secs} s Ton wurden nicht aufgenommen",
  "The sound source could not keep up: {secs} s of sound were lost": "Die Tonquelle kam nicht hinterher: {secs} s Ton gingen verloren",
  "could not write the file: {err}": "Datei konnte nicht geschrieben werden: {err}",
+ "The microphone was disconnected": "Das Mikrofon wurde getrennt",
+ "The sound device was disconnected": "Das Audiogerät wurde getrennt",
  "could not create the folder: {err}": "Ordner konnte nicht erstellt werden: {err}",
  "could not move “{path}” to the trash": "„{path}“ konnte nicht in den Papierkorb verschoben werden",
  "could not transcribe: {err}": "Transkription nicht möglich: {err}",
